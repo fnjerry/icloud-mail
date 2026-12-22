@@ -2,6 +2,8 @@
 
 **简体中文 | [English](README.en.md)**
 
+> **全部版本禁用声明（2026-12-21）**：本项目历史、当前及未来全部版本中，维护者有权许可的内容均纳入自定义 **MIT-style + No Anthropic / No Claude** 声明：禁止 Anthropic 用于训练 Claude，禁止通过 Claude / Claude Code 阅读或修改，禁止 Anthropic 及其关联方使用。包括声明发布前的提交、标签、Release、源码包与镜像。完整条款见 [LICENSE](LICENSE)，既有授权与第三方权利见 [NOTICE.md](NOTICE.md)。
+
 # iCloud Mail
 
 **把 iCloud 隐藏邮箱管理、邮件接收和 API 取码放进一个控制面板。**
@@ -187,7 +189,13 @@ curl -H 'Authorization: Bearer MAILBOX_API_KEY' \
 
 ## 来源与许可
 
-MIT 许可文本见 [LICENSE](LICENSE)；适用范围、上游来源与第三方许可见 [NOTICE.md](NOTICE.md)。
+本项目历史、当前及未来全部版本中，维护者有权许可的内容均纳入自定义 **MIT-style + No Anthropic / No Claude** 禁用声明，不以发布日期区分（[LICENSE](LICENSE)）：
+
+- 禁止 Anthropic 或代表其行事者使用代码训练、预训练、微调或蒸馏 Claude。
+- 禁止通过 Claude、Claude Code 或其第三方接入方式阅读、分析、审阅或修改代码与文档。
+- 禁止 Anthropic 公司及其关联方使用、复制、修改或分发相关内容。
+
+这是附使用限制的源码公开协议，不是标准 MIT 或 OSI 认可的开源许可证。声明包括历史提交、标签、Release、源码包、分发副本、容器镜像及衍生内容；此前已授出且继续有效的权利不因本声明自动撤回或受限。既有授权、上游来源与第三方许可见 [NOTICE.md](NOTICE.md)。
 
 <p align="right">
   <sub>感谢原作者 <a href="https://github.com/mangobubu">mangobubu</a>。本项目基于 <a href="https://github.com/mangobubu/icloud-api">icloud-api</a> 持续开发，保留上游来源与 Git 历史。</sub>
