@@ -1,6 +1,6 @@
 # 安装与交付
 
-官方仓库：<https://github.com/t508708/icloud-mail>。当前版本为 **v0.3.0-rc.6**（预发布候选版），支持 GHCR 多架构镜像（`linux/amd64`、`linux/arm64`）、私人预发布镜像源、源码构建以及 Linux amd64 离线镜像包，完整演进记录见 [更新日志](CHANGELOG.md)。仓库仅包含 Web 控制面板、Go 核心网关、Sidecar 设备边车源码（含上游拉取校验脚本与纯源码独立编译脚本）与 Docker 编排定义，不含任何专有/第三方预编译二进制、真实账号、邮件、密钥、证书或服务器运行数据。许可限制与上游致谢见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
+官方仓库：<https://github.com/t508708/icloud-mail>。当前版本为 **v0.3.0-rc.9**（预发布候选版），支持 GHCR 多架构镜像（`linux/amd64`、`linux/arm64`）、私人预发布镜像源、源码构建以及 Linux amd64 离线镜像包，完整演进记录见 [更新日志](CHANGELOG.md)。仓库仅包含 Web 控制面板、Go 核心网关、Sidecar 设备边车源码（含上游拉取校验脚本与纯源码独立编译脚本）与 Docker 编排定义，不含任何专有/第三方预编译二进制、真实账号、邮件、密钥、证书或服务器运行数据。许可限制与上游致谢见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
 
 ## 1. 标准镜像安装（GHCR / 私有镜像仓库）
 
@@ -82,8 +82,8 @@ docker compose -f compose.yaml -f compose.sidecar.yaml up -d --wait
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
-unzip icloud-mail-v0.3.0-rc.6-linux-amd64.zip
-cd icloud-mail-v0.3.0-rc.6
+unzip icloud-mail-v0.3.0-rc.9-linux-amd64.zip
+cd icloud-mail-v0.3.0-rc.9
 cp -n .env.example .env
 chmod 600 .env
 docker load -i images/linux-amd64.tar.gz
@@ -91,6 +91,19 @@ docker compose -f compose.yaml -f compose.offline.yaml up -d --no-build --pull n
 ```
 
 ## 发布记录
+
+### v0.3.0-rc.9（2026-12-25 · 预发布候选版）
+
+- **彻底根治高频 Apple HTTP 429 限流与后台 13~15 分钟自动重登风暴**：在 `applenative.ICloudMailSetupClient` 与 `applefamily` 全链路切为每跳现取新鲜一次性 `X-Apple-I-MD` OTP，消除静态复用、写后 303 双写与日志邮箱泄露，已有合法 `@icloud.com` 跳过冗余探测并封顶候选探测至 3 个；解耦原生登录落盘与首邮自动开通，可降级错保留已认证原生会话并双写透传 `mailbox_bootstrap_warning`（防误切 `ReceiveModeNative` 且不吞不可降级错）；修复 `store.SaveAccountAutoLoginState` 原子清零已满足 `demanded_at` 与 `hmesync` 休眠判定，停掉 Native-First 及静默 `on_demand` 13m/15m 自动重登永动机；移除只读转发查询与原生健康态无条件唤醒双 Web 通道消除 `-900007` 碰撞；全 HTTP 429 出口补齐 `Retry-After` 并清晰区分本地冷却与 Apple 限流。
+
+### v0.3.0-rc.8（2026-12-25 · 预发布候选版）
+
+- **修复全局默认代理与单账号独立代理下新账号接入必报 `DEVICE_SIDECAR_NODE_UNKNOWN` / 502 的根因**：在 `applenative.DeviceSidecarPool` 新增 `HasSingleDefaultNode()`，修正 `selectedSidecar` 将代理指纹哈希 `egress:<64-hex>` 直接当成 Sidecar 节点名查询的问题；单节点 `"default"` 且未配置显式 `DeviceSidecarEgressGroups` 路由表时自动回退 `"default"` 并按请求强制透传 `proxy_url` / `upstream_proxy_url` / `require_proxy: true`，混合多节点或显式路由表场景下未映射代理仍严格 fail-closed 拒接；同步在 `writeAPSError` 补齐 `503 DEVICE_SIDECAR_NODE_UNKNOWN` 与 `400 DEVICE_SIDECAR_PROXY_REQUIRED` 精确错误映射并新增 13 组回归单测。
+
+### v0.3.0-rc.7（2026-12-25 · 预发布候选版）
+
+- **修复已激活 iCloud+ 账号无真机 NAC 时误报 `invalid_mac_identity / 3005`**：对标准开源部署下无证明 `3005`（`HasNAC=false` 且非 OABS 配置错）进行精准降权，避免吞噬 `NOT_ACTIVATED` / `MOBILEME_STATUS_1` / `STATUS_3001` 等真实状态；恢复 2FA 回调阶段用户所选区域（`global`/`cn`）并统一 `LoginDelegates` 全系列与 `PrepareNativeAccountTerms` 的非终态跨区重试与重定向逻辑；打通无证明 `3005` 场景下的 `BridgeAcceptTermsPre2FA` 网页条款确认与单次受保护的首枚 `@icloud.com` 邮箱补建兜底，严格保留 OABS 配置错与有证明 `3005` 的硬件诊断定位。
+- **修复 Store 一键连接自动 2FA、历史 `remote_v3` 升级死锁与 Sidecar 代理围栏阻断 `5223`**：Store 统一 UA 回调至 `Configurator/2.18` 并自动清除陈旧 `Configurator/2.21` / `auth.itunes.apple.com` 路由缓存，恢复本机自动 2FA 闭环并增加脱敏回落日志；解除历史 `remote_v3` 账号在旧 Anisette 下线后无法平滑迁移至 `sidecar_adi` 的死锁，在 `StartDeviceOnboard` 建号前前置拦截并升级 `503 ANISETTE_NOT_CONFIGURED` 排障指引；重构 `sidecar/apple-device/fence.c`、`store_http.py` 与 `server.py`，将代理账号下 Apple 官方 APNs TCP `5223`（`17.0.0.0/8`、`::ffff:17.0.0.0/104`、`2620:149::/32`、`2403:300::/32`）通过本地回环 HTTP `CONNECT` 代理桥透明隧道转发（支持单跳及链式代理、零公网直连泄露、fail-closed），解决添号报 `502 DEVICE_SIDECAR_FAILED` 的缺陷，同时在 `worker_provision.py` 非零退出时脱敏提取错误详情。
 
 ### v0.3.0-rc.6（2026-12-24 · 预发布候选版）
 
