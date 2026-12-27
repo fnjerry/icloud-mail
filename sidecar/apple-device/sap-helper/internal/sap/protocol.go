@@ -12,7 +12,7 @@ import (
 	"howett.net/plist"
 )
 
-const defaultSAPUserAgent = "Configurator/2.17 (Macintosh; OS X 15.2; 24C101) AppleWebKit/0620.1.16.11.6"
+const defaultSAPUserAgent = "Configurator/2.18 (Macintosh; OS X 15.2; 24C101) AppleWebKit/0621.1.15.11.10"
 
 // ResolveUserAgent selects an explicit User-Agent or synthesizes one matching the account OS version.
 func ResolveUserAgent(userAgent, osVersion string) string {
@@ -24,6 +24,8 @@ func ResolveUserAgent(userAgent, osVersion string) string {
 	if cleanOS != "" && !strings.ContainsAny(cleanOS, "\r\n\x00;()") {
 		build := "23G93"
 		switch {
+		case strings.HasPrefix(cleanOS, "26.") || cleanOS == "26" || strings.HasPrefix(cleanOS, "16.") || cleanOS == "16":
+			build = "25A354"
 		case strings.HasPrefix(cleanOS, "15.") || cleanOS == "15":
 			build = "24C101"
 		case strings.HasPrefix(cleanOS, "14.") || cleanOS == "14":
@@ -31,7 +33,7 @@ func ResolveUserAgent(userAgent, osVersion string) string {
 		case strings.HasPrefix(cleanOS, "13.") || cleanOS == "13":
 			build = "22G720"
 		}
-		return fmt.Sprintf("Configurator/2.17 (Macintosh; OS X %s; %s) AppleWebKit/0620.1.16.11.6", cleanOS, build)
+		return fmt.Sprintf("Configurator/2.18 (Macintosh; OS X %s; %s) AppleWebKit/0621.1.15.11.10", cleanOS, build)
 	}
 	return defaultSAPUserAgent
 }
@@ -45,10 +47,11 @@ const (
 type setupProtocol struct {
 	client    *http.Client
 	userAgent string
+	osVersion string
 }
 
 func (p setupProtocol) effectiveUserAgent() string {
-	return ResolveUserAgent(p.userAgent, "")
+	return ResolveUserAgent(p.userAgent, p.osVersion)
 }
 
 func (p setupProtocol) certificate(ctx context.Context, endpoint string) ([]byte, error) {

@@ -306,6 +306,7 @@ func (s *Store) createAutoAliasCandidate(
 	if err := tx.Commit(); err != nil {
 		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("commit automatic alias creation: %w", err)
 	}
+	s.markPoolEnrollDirty()
 	if createdAlias.Enabled && !existing {
 		s.PublishOperationalEvent("alias_create", "info", alias.AccountID, now)
 	}
@@ -568,6 +569,7 @@ func (s *Store) confirmPendingAutoAlias(
 	if err := tx.Commit(); err != nil {
 		return domain.Alias{}, domain.AppleWebSession{}, fmt.Errorf("commit pending automatic alias confirmation: %w", err)
 	}
+	s.markPoolEnrollDirty()
 	s.PublishOperationalEvent("alias_create", "info", session.AccountID, now)
 	return confirmedAlias, savedSession, nil
 }
@@ -624,6 +626,9 @@ func (s *Store) saveAppleSessionTx(
 ) error {
 	if table != appleWebSessionTable && table != appleAccountSessionTable {
 		return fmt.Errorf("save Apple session: invalid session table")
+	}
+	if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, session.Ciphertext); err != nil {
+		return err
 	}
 	validatedAt := session.LastValidatedAt
 	if validatedAt == nil || validatedAt.IsZero() {

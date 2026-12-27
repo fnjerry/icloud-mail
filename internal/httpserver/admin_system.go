@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,11 +25,25 @@ import (
 
 const systemChallengeExpiryInterval = 5 * time.Second
 
-const systemMaintenanceInterval = 30 * time.Second
+const systemMaintenanceInterval = 60 * time.Second
 
 type systemMaintenanceState struct {
-	running atomic.Bool
-	nodes   atomic.Pointer[[]applenative.SidecarNodeDiagnostics]
+	running   atomic.Bool
+	nodes     atomic.Pointer[[]applenative.SidecarNodeDiagnostics]
+	probeOnce sync.Once
+	probes    *ttlSingleflightCache[struct{}, []applenative.SidecarNodeDiagnostics]
+}
+
+func (state *systemMaintenanceState) sidecarDiagnostics(ctx context.Context, now time.Time, probe func(context.Context) []applenative.SidecarNodeDiagnostics) ([]applenative.SidecarNodeDiagnostics, error) {
+	state.probeOnce.Do(func() {
+		state.probes = newTTLSingleflightCache[struct{}, []applenative.SidecarNodeDiagnostics](15*time.Second, 1)
+	})
+	return state.probes.GetOrLoad(ctx, struct{}{}, now, func(runCtx context.Context) ([]applenative.SidecarNodeDiagnostics, error) {
+		probeCtx, cancel := context.WithTimeout(runCtx, 10*time.Second)
+		defer cancel()
+		nodes := probe(probeCtx)
+		return nodes, probeCtx.Err()
+	})
 }
 
 // Run under the service worker context so a scrape never waits for maintenance
@@ -413,9 +428,6 @@ func (s *Server) adminSystemSelfCheck(c *gin.Context) {
 	if requirementsErr != nil {
 		local = append(local, systemCheck{"account_requirements", "unhealthy", "账号收件配置读取失败"})
 	}
-	if err := s.expireSystemChallenges(ctx); err != nil {
-		local = append(local, systemCheck{"challenges", "degraded", "过期验证码记录整理失败"})
-	}
 	keyringState := "healthy"
 	if s.cipher == nil {
 		keyringState = "unhealthy"
@@ -491,8 +503,10 @@ func (s *Server) adminSystemSelfCheck(c *gin.Context) {
 			schedulerState = "degraded"
 		}
 		local = append(local, systemCheck{"scheduler", schedulerState, "账号调度器运行状态"})
-		nodes = s.familyService.SidecarDiagnostics(ctx)
-		if len(nodes) == 0 {
+		nodes, err = s.systemMaintenance.sidecarDiagnostics(ctx, s.now(), s.familyService.SidecarDiagnostics)
+		if err != nil {
+			local = append(local, systemCheck{"sidecar", "degraded", "节点诊断未能及时完成"})
+		} else if len(nodes) == 0 {
 			state := "idle"
 			detail := "内嵌原生引擎（未外挂节点）"
 			if strings.EqualFold(strings.TrimSpace(s.cfg.StoreHTTPTransport), "sidecar") && requirements.RuntimeAccounts > 0 {
@@ -509,7 +523,6 @@ func (s *Server) adminSystemSelfCheck(c *gin.Context) {
 			local = append(local, systemCheck{"sidecar:" + node.Node, state, "本地节点诊断"})
 		}
 	}
-	s.reconcileStaleCapabilities(ctx)
 	m, err := s.store.SystemObservability(ctx, nil)
 	if err != nil {
 		recent = append(recent, systemCheck{"apple_capabilities", "degraded", "近期持久记录读取失败"})
@@ -675,12 +688,7 @@ func (s *Server) adminSystemAntiBanOverview(c *gin.Context) {
 	frozenViews := make([]antiBanFrozenAccountView, 0, len(overview.FrozenAccounts))
 	for _, st := range overview.FrozenAccounts {
 		item := antiBanFrozenAccountView{AccountRiskState: st}
-		if s.store != nil && st.AccountID > 0 {
-			if acc, getErr := s.store.GetAccount(c.Request.Context(), st.AccountID); getErr == nil {
-				item.Email = acc.Email
-				item.Name = acc.Name
-			}
-		}
+		item.Email, item.Name = overview.FrozenAccountLabel(st.AccountID)
 		frozenViews = append(frozenViews, item)
 	}
 	protections := overview.Protections
@@ -756,6 +764,9 @@ func (s *Server) adminSystemUpdateAntiBanPolicy(c *gin.Context) {
 		s.writeAdminAPIInternalError(c, err)
 		return
 	}
+	if updated.PanicStop {
+		s.triggerPanicStopShutdown(c.Request.Context())
+	}
 	detail := fmt.Sprintf(
 		"panic_stop=%t require_dedicated_proxy=%t threshold=%d window_sec=%d cooldown_sec=%d spacing_ms=%d cross_spacing_ms=%d block_cross_region=%t block_datacenter=%t warmup=%t stage0=%dh/%d stage1=%dh/%d reprovision_limit=%d",
 		updated.PanicStop, updated.RequireDedicatedProxy, updated.EgressCascadeThreshold,
@@ -786,6 +797,71 @@ func (s *Server) adminSystemUpdateAntiBanPolicy(c *gin.Context) {
 		"warmup_stage1_hourly_limit":      updated.WarmupStage1HourlyLimit,
 		"reprovision_daily_limit":         updated.ReprovisionDailyLimit,
 	})
+}
+
+func (s *Server) triggerPanicStopShutdown(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	targets := make([]any, 0, 4)
+	if s.familyService != nil {
+		targets = append(targets, s.familyService)
+	}
+	if s.mailSyncObserver != nil {
+		targets = append(targets, s.mailSyncObserver)
+	}
+	if s.accountSyncReader != nil {
+		targets = append(targets, s.accountSyncReader)
+	}
+	if hme := s.hmeSyncSnapshot(); hme != nil {
+		targets = append(targets, hme)
+	}
+	invokeCancelAPS := func(v any) {
+		switch t := v.(type) {
+		case interface{ CancelAllAPSWorkers() }:
+			t.CancelAllAPSWorkers()
+		case interface{ CancelAllAPSWorkers() int }:
+			t.CancelAllAPSWorkers()
+		case interface{ CancelAllAPSWorkers(context.Context) }:
+			t.CancelAllAPSWorkers(ctx)
+		case interface{ CancelAllAPSWorkers(context.Context) int }:
+			t.CancelAllAPSWorkers(ctx)
+		}
+	}
+	invokeEvictIdle := func(v any) {
+		switch t := v.(type) {
+		case interface{ EvictAllIdleConnections() }:
+			t.EvictAllIdleConnections()
+		case interface{ EvictAllIdleConnections() int }:
+			t.EvictAllIdleConnections()
+		case interface{ EvictAllIdleConnections(context.Context) }:
+			t.EvictAllIdleConnections(ctx)
+		case interface{ EvictAllIdleConnections(context.Context) int }:
+			t.EvictAllIdleConnections(ctx)
+		}
+	}
+	seen := make([]any, 0, len(targets))
+	for _, target := range targets {
+		dup := false
+		if t := reflect.TypeOf(target); t != nil && t.Comparable() {
+			for _, prev := range seen {
+				if pt := reflect.TypeOf(prev); pt != nil && pt.Comparable() && prev == target {
+					dup = true
+					break
+				}
+			}
+		}
+		if dup {
+			continue
+		}
+		seen = append(seen, target)
+		invokeCancelAPS(target)
+		invokeEvictIdle(target)
+	}
+	s.evictDefaultEgressRuntime(ctx)
 }
 
 func (s *Server) adminSystemResetEgressHealth(c *gin.Context) {

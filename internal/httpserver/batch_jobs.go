@@ -15,6 +15,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"icloud-api/internal/domain"
+	"icloud-api/internal/netproxy"
 	"icloud-api/internal/store"
 	"icloud-api/internal/syncer"
 )
@@ -38,12 +39,31 @@ func batchPermission(kind string, heal bool) string {
 	}
 	return map[string]string{"alias_create": adminPermissionWriteHMEFamily, "alias_delete": adminPermissionWriteHMEFamily, "account_sync": adminPermissionManageAccount, "account_doctor": adminPermissionView}[kind]
 }
+
+type batchJobCreateStore interface {
+	adminGrantRepository
+	GetAdminByID(context.Context, int64) (domain.Admin, error)
+	GetBatchJobByIdempotency(context.Context, int64, string) (store.BatchJob, error)
+	GetBatchJob(context.Context, int64) (store.BatchJob, []store.BatchJobItem, error)
+	GetAlias(context.Context, int64) (domain.Alias, error)
+	GetAccount(context.Context, int64) (domain.Account, error)
+	GetMailGroup(context.Context, int64) (domain.MailGroup, error)
+	CreateBatchJob(context.Context, store.BatchJob, []store.BatchJobItem) (store.BatchJob, bool, error)
+}
+
 func (s *Server) batchAuthorized(ctx context.Context, adminID int64, job store.BatchJob, items []store.BatchJobItem, read bool) (bool, error) {
-	admin, err := s.store.GetAdminByID(ctx, adminID)
+	return batchAuthorizedWithStore(ctx, s.store, adminID, job, items, read)
+}
+
+func batchAuthorizedWithStore(ctx context.Context, st interface {
+	adminGrantRepository
+	GetAdminByID(context.Context, int64) (domain.Admin, error)
+}, adminID int64, job store.BatchJob, items []store.BatchJobItem, read bool) (bool, error) {
+	admin, err := st.GetAdminByID(ctx, adminID)
 	if err != nil || admin.Disabled {
 		return false, err
 	}
-	grants, err := loadAdminGrantSnapshot(ctx, s.store, adminID)
+	grants, err := loadAdminGrantSnapshot(ctx, st, adminID)
 	if err != nil {
 		return false, err
 	}
@@ -65,6 +85,20 @@ func (s *Server) batchAuthorized(ctx context.Context, adminID int64, job store.B
 	}
 	return true, nil
 }
+
+func batchCreateAggregateAllowed(grants *adminGrantSnapshot, kind string, autoHeal bool) bool {
+	for _, permission := range []string{batchPermission(kind, autoHeal), adminPermissionView} {
+		if grants.allows(0, permission) || grants.unlistedAccountAllows(permission) {
+			return true
+		}
+		for accountID := range grants.permissions {
+			if accountID > 0 && grants.allows(accountID, permission) {
+				return true
+			}
+		}
+	}
+	return false
+}
 func batchIDs(ids []int64) ([]int64, error) {
 	slices.Sort(ids)
 	for _, id := range ids {
@@ -75,6 +109,10 @@ func batchIDs(ids []int64) ([]int64, error) {
 	return slices.Compact(ids), nil
 }
 func (s *Server) adminAPICreateBatchJob(c *gin.Context) {
+	s.adminAPICreateBatchJobWithStore(c, s.store)
+}
+
+func (s *Server) adminAPICreateBatchJobWithStore(c *gin.Context, st batchJobCreateStore) {
 	input := batchJobRequest{ShardSize: 10, MaxAttempts: 3, CountPerAccount: 1}
 	if !decodeAdminAPIJSON(c, &input) {
 		return
@@ -92,19 +130,28 @@ func (s *Server) adminAPICreateBatchJob(c *gin.Context) {
 		writeAdminAPIError(c, 400, "VALIDATION_FAILED", "批量任务目标无效")
 		return
 	}
+	grants, grantErr := s.adminAPIGrantSnapshot(c)
+	if grantErr != nil {
+		s.writeAdminAPIInternalError(c, grantErr)
+		return
+	}
+	if !batchCreateAggregateAllowed(grants, input.Kind, input.AutoHeal) {
+		s.adminAPIDenyResourcePermission(c, 0, batchPermission(input.Kind, input.AutoHeal))
+		return
+	}
 	items := []store.BatchJobItem{}
 	options, _ := json.Marshal(input)
 	digest := sha256.Sum256(options)
 	session := mustSession(c)
 	job := store.BatchJob{Kind: input.Kind, CreatedByAdminID: session.AdminID, CreatedByUsername: session.Username, IdempotencyKey: input.IdempotencyKey, PayloadFingerprint: hex.EncodeToString(digest[:]), OptionsJSON: string(options), ShardSize: input.ShardSize, MaxAttempts: input.MaxAttempts}
-	existing, e := s.store.GetBatchJobByIdempotency(c.Request.Context(), session.AdminID, input.IdempotencyKey)
+	existing, e := st.GetBatchJobByIdempotency(c.Request.Context(), session.AdminID, input.IdempotencyKey)
 	reused := e == nil
 	if reused {
 		if existing.PayloadFingerprint != job.PayloadFingerprint {
 			s.batchError(c, store.ErrBatchIdempotencyConflict)
 			return
 		}
-		job, items, err = s.store.GetBatchJob(c.Request.Context(), existing.ID)
+		job, items, err = st.GetBatchJob(c.Request.Context(), existing.ID)
 	} else if !errors.Is(e, store.ErrNotFound) {
 		err = e
 	}
@@ -126,11 +173,11 @@ func (s *Server) adminAPICreateBatchJob(c *gin.Context) {
 		item := store.BatchJobItem{AccountID: id, TargetID: id}
 		if input.Kind == "alias_delete" {
 			var alias domain.Alias
-			alias, err = s.store.GetAlias(c.Request.Context(), id)
+			alias, err = st.GetAlias(c.Request.Context(), id)
 			item.AccountID, item.TargetLabel = alias.AccountID, alias.Address
 		} else {
 			var account domain.Account
-			account, err = s.store.GetAccount(c.Request.Context(), id)
+			account, err = st.GetAccount(c.Request.Context(), id)
 			item.TargetLabel = account.Name
 		}
 		if err != nil {
@@ -146,12 +193,12 @@ func (s *Server) adminAPICreateBatchJob(c *gin.Context) {
 		return
 	}
 	if input.GroupID != nil && !reused {
-		if _, e := s.store.GetMailGroup(c.Request.Context(), *input.GroupID); e != nil {
+		if _, e := st.GetMailGroup(c.Request.Context(), *input.GroupID); e != nil {
 			writeAdminAPIError(c, 400, "VALIDATION_FAILED", "邮箱分组无效")
 			return
 		}
 	}
-	allowed, e := s.batchAuthorized(c.Request.Context(), session.AdminID, job, items, false)
+	allowed, e := batchAuthorizedWithStore(c.Request.Context(), st, session.AdminID, job, items, false)
 	if e != nil {
 		s.writeAdminAPIInternalError(c, e)
 		return
@@ -161,7 +208,7 @@ func (s *Server) adminAPICreateBatchJob(c *gin.Context) {
 		return
 	}
 	if !reused {
-		job, reused, e = s.store.CreateBatchJob(c.Request.Context(), job, items)
+		job, reused, e = st.CreateBatchJob(c.Request.Context(), job, items)
 	}
 	if e != nil {
 		s.batchError(c, e)
@@ -239,7 +286,7 @@ func (s *Server) adminAPIListBatchJobs(c *gin.Context) {
 	if ok {
 		checkedAt := s.now().UTC()
 		var lastTaskAt *time.Time
-		for _, job := range jobs {
+		for _, job := range visible {
 			candidate := job.UpdatedAt
 			if job.FinishedAt != nil {
 				candidate = *job.FinishedAt
@@ -322,8 +369,13 @@ func (s *Server) notifyBatchJobs() {
 
 // ProcessBatchJobsOnce runs one durable shard and is also used by deterministic cases.
 func (s *Server) ProcessBatchJobsOnce(ctx context.Context) error {
+	ctx = netproxy.WithoutManualEgress(ctx)
 	s.batchMu.Lock()
 	defer s.batchMu.Unlock()
+	active, err := s.store.HasActiveBatchJobs(ctx)
+	if err != nil || !active {
+		return err
+	}
 	limit := 1
 	for n := 0; n < limit; n++ {
 		items, err := s.store.ClaimBatchJobItems(ctx)
@@ -372,10 +424,12 @@ func (s *Server) ProcessBatchJobsOnce(ctx context.Context) error {
 			return err
 		}
 	}
+	// A full shard may leave more runnable items. Coalesce with concurrent submissions.
+	s.notifyBatchJobs()
 	return nil
 }
 func (s *Server) executeBatchItem(ctx context.Context, job store.BatchJob, item store.BatchJobItem) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, batchItemTimeout(job.Kind))
+	ctx, cancel := context.WithTimeout(netproxy.WithoutManualEgress(ctx), batchItemTimeout(job.Kind))
 	defer cancel()
 	var options batchJobRequest
 	if err := json.Unmarshal([]byte(job.OptionsJSON), &options); err != nil {
@@ -481,6 +535,7 @@ func batchItemTimeout(kind string) time.Duration {
 
 // StartBatchJobWorker blocks until cancellation; the caller waits for its return during shutdown.
 func (s *Server) StartBatchJobWorker(ctx context.Context) {
+	ctx = netproxy.WithoutManualEgress(ctx)
 	stopSelfHeal := s.startSelfHealWorker(ctx)
 	defer stopSelfHeal()
 	recoverItems := func(cutoff time.Time) {
@@ -491,14 +546,14 @@ func (s *Server) StartBatchJobWorker(ctx context.Context) {
 	recoverItems(s.now().UTC())
 	nextRecovery := s.now().Add(time.Minute)
 	s.notifyBatchJobs()
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
+	timer := time.NewTimer(30 * time.Second)
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-s.batchWake:
-		case <-ticker.C:
+		case <-timer.C:
 		}
 		if !s.now().Before(nextRecovery) {
 			recoverItems(s.now().Add(-15 * time.Minute))
@@ -507,5 +562,6 @@ func (s *Server) StartBatchJobWorker(ctx context.Context) {
 		if err := s.ProcessBatchJobsOnce(ctx); err != nil && ctx.Err() == nil {
 			s.logger.Error("批量任务处理失败")
 		}
+		timer.Reset(min(30*time.Second, max(time.Second, nextRecovery.Sub(s.now()))))
 	}
 }

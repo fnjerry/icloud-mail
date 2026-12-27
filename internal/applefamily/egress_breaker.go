@@ -20,6 +20,34 @@ import (
 
 var ErrEgressOpen = errors.New("EGRESS_CIRCUIT_OPEN")
 
+// EgressOpenError wraps ErrEgressOpen with structured reason, scope, and
+// remaining cooldown so HTTP/UI layers can report exact causes and Retry-After.
+type EgressOpenError struct {
+	Reason        string
+	Scope         string // "shared" or "account"
+	Fingerprint   string
+	RetryAfter    time.Duration
+	TrippedByRisk bool
+}
+
+func (e *EgressOpenError) Error() string {
+	if e == nil {
+		return ErrEgressOpen.Error()
+	}
+	return ErrEgressOpen.Error()
+}
+
+func (e *EgressOpenError) Unwrap() error {
+	return ErrEgressOpen
+}
+
+func (e *EgressOpenError) RetryAfterDuration() time.Duration {
+	if e == nil || e.RetryAfter < 0 {
+		return 0
+	}
+	return e.RetryAfter
+}
+
 const (
 	defaultRiskCascadeThreshold  = 2
 	defaultRiskCascadeWindow     = 30 * time.Minute
@@ -178,18 +206,20 @@ type egressCircuit struct {
 // EgressPermit must be observed exactly once, including canceled requests.
 // Its unexported fields prevent callers from admitting an unapproved probe.
 type EgressPermit struct {
-	owner      *EgressBreaker
-	circuit    *egressCircuit
-	key        string
-	generation uint64
-	probe      bool
-	done       bool
-	accountID  int64
+	owner        *EgressBreaker
+	circuit      *egressCircuit
+	key          string
+	generation   uint64
+	probe        bool
+	manualBypass bool
+	done         bool
+	accountID    int64
 
 	acctCircuit    *egressCircuit
 	acctKey        string
 	acctGeneration uint64
 	acctProbe      bool
+	acctBypass     bool
 }
 
 type EgressBreaker struct {
@@ -289,6 +319,94 @@ func (b *EgressBreaker) IsOpen(identity EgressIdentity) bool {
 	return b.circuits[key].blocks(now) || b.circuits[egressAccountKey(key, identity.AccountID)].blocks(now)
 }
 
+// IsOpenFor reports whether the circuit blocks an operation under the given
+// manual-interactive mode. Manual requests bypass local egress breakers.
+func (b *EgressBreaker) IsOpenFor(identity EgressIdentity, manual bool) bool {
+	if manual {
+		return false
+	}
+	return b.IsOpen(identity)
+}
+
+// OpenError performs a side-effect-free read-only check and returns structured
+// reason, scope, and remaining cooldown if the circuit is currently open.
+func (b *EgressBreaker) OpenError(identity EgressIdentity) *EgressOpenError {
+	if b == nil {
+		return nil
+	}
+	key := identity.Fingerprint()
+	acctKey := egressAccountKey(key, identity.AccountID)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.openErrorLocked(key, acctKey, b.now())
+}
+
+func (b *EgressBreaker) openErrorLocked(key, acctKey string, now time.Time) *EgressOpenError {
+	c := b.circuits[key]
+	if c.blocksCircuit(now) {
+		reason := c.reason
+		if reason == "" {
+			if c.trippedByRisk {
+				reason = "risk_cascade"
+			} else {
+				reason = "network"
+			}
+		}
+		var retryAfter time.Duration
+		if !c.until.IsZero() && now.Before(c.until) {
+			retryAfter = c.until.Sub(now)
+		}
+		return &EgressOpenError{
+			Reason:        reason,
+			Scope:         "shared",
+			Fingerprint:   key,
+			RetryAfter:    retryAfter,
+			TrippedByRisk: c.trippedByRisk,
+		}
+	}
+	if c.blocksSharedRate(now) {
+		return &EgressOpenError{
+			Reason:        "shared_rate_limit",
+			Scope:         "shared",
+			Fingerprint:   key,
+			RetryAfter:    c.sharedRateUntil.Sub(now),
+			TrippedByRisk: false,
+		}
+	}
+	acct := b.circuits[acctKey]
+	if acct.blocksCircuit(now) {
+		reason := acct.reason
+		if reason == "" {
+			if acct.trippedByRisk {
+				reason = "risk_isolated"
+			} else {
+				reason = "rate_limited"
+			}
+		}
+		var retryAfter time.Duration
+		if !acct.until.IsZero() && now.Before(acct.until) {
+			retryAfter = acct.until.Sub(now)
+		}
+		return &EgressOpenError{
+			Reason:        reason,
+			Scope:         "account",
+			Fingerprint:   acctKey,
+			RetryAfter:    retryAfter,
+			TrippedByRisk: acct.trippedByRisk,
+		}
+	}
+	if acct.blocksSharedRate(now) {
+		return &EgressOpenError{
+			Reason:        "shared_rate_limit",
+			Scope:         "account",
+			Fingerprint:   acctKey,
+			RetryAfter:    acct.sharedRateUntil.Sub(now),
+			TrippedByRisk: false,
+		}
+	}
+	return nil
+}
+
 func (b *EgressBreaker) Begin(identity EgressIdentity) (*EgressPermit, error) {
 	return b.begin(identity, false)
 }
@@ -301,8 +419,67 @@ func (b *EgressBreaker) begin(identity EgressIdentity, manual bool) (*EgressPerm
 	now := b.now()
 	c := b.circuits[key]
 	acct := b.circuits[acctKey]
-	if c.blocksCircuit(now) || (!manual && c.blocksSharedRate(now)) || acct.blocks(now) || !b.reserveCircuitSlots(now, key, acctKey) {
-		return nil, ErrEgressOpen
+
+	if manual {
+		if c == nil || (acctKey != "" && acct == nil) {
+			if b.reserveCircuitSlots(now, key, acctKey) {
+				if c == nil {
+					c = &egressCircuit{}
+					b.circuits[key] = c
+				}
+				if acctKey != "" && acct == nil {
+					acct = &egressCircuit{}
+					b.circuits[acctKey] = acct
+				}
+			}
+		}
+		var (
+			sharedGen    uint64
+			manualBypass bool
+		)
+		if c == nil {
+			manualBypass = true
+		} else {
+			c.lastSeen = now
+			c.prune(now, b.window, b.cascadeWindow, b.sharedRateLimitWindow)
+			sharedGen = c.generation
+			if c.blocksCircuit(now) || c.blocksSharedRate(now) || !c.until.IsZero() {
+				manualBypass = true
+			}
+		}
+		permit := &EgressPermit{
+			owner:        b,
+			circuit:      c,
+			key:          key,
+			generation:   sharedGen,
+			probe:        false,
+			manualBypass: manualBypass,
+			accountID:    identity.AccountID,
+		}
+		if acct != nil {
+			acct.lastSeen = now
+			acct.prune(now, b.window, b.cascadeWindow, b.sharedRateLimitWindow)
+			permit.acctCircuit = acct
+			permit.acctKey = acctKey
+			permit.acctGeneration = acct.generation
+			permit.acctProbe = false
+			permit.acctBypass = acct.blocks(now) || !acct.until.IsZero()
+		} else if acctKey != "" {
+			permit.acctKey = acctKey
+			permit.acctBypass = true
+		}
+		return permit, nil
+	}
+
+	if openErr := b.openErrorLocked(key, acctKey, now); openErr != nil {
+		return nil, openErr
+	}
+	if !b.reserveCircuitSlots(now, key, acctKey) {
+		return nil, &EgressOpenError{
+			Reason:      "capacity_exhausted",
+			Scope:       "shared",
+			Fingerprint: key,
+		}
 	}
 	if c == nil {
 		c = &egressCircuit{}
@@ -543,11 +720,15 @@ func (b *EgressBreaker) RestorePersistedStates(records []EgressPersistedRecord) 
 		b.circuits = make(map[string]*egressCircuit)
 	}
 	restored := 0
+	maxOpenUntil := now.Add(maxRiskDurationLimit)
 	for _, rec := range records {
 		var st PersistedEgressState
 		parsed := false
 		if strings.TrimSpace(rec.StateJSON) != "" {
 			if err := json.Unmarshal([]byte(rec.StateJSON), &st); err == nil {
+				if st.Version != 0 && st.Version != persistedEgressStateVersion {
+					continue
+				}
 				parsed = true
 			}
 		}
@@ -558,11 +739,15 @@ func (b *EgressBreaker) RestorePersistedStates(records []EgressPersistedRecord) 
 		if key == "" {
 			continue
 		}
-		// 跳过内存中已存在或运行期已更新/重置过的 key，防止晚到 DB 恢复覆盖最新运行态。
-		if _, exists := b.circuits[key]; exists {
+		// 仅跳过运行期已更新/重置过，或内存中已有非空活跃状态的 key；
+		// 允许恢复状态覆盖冷启动预创建的空桶，防止晚到恢复丢弃持久化熔断。
+		if _, touched := b.touchedKeys[key]; touched {
 			continue
 		}
-		if _, touched := b.touchedKeys[key]; touched {
+		if existing, exists := b.circuits[key]; exists && existing != nil &&
+			(!existing.until.IsZero() || !existing.sharedRateUntil.IsZero() || existing.trippedByRisk || existing.probe ||
+				existing.level > 0 || existing.consecutive > 0 || existing.riskFailures > 0 ||
+				len(existing.failures) > 0 || len(existing.riskEvents) > 0 || len(existing.rateEvents) > 0) {
 			continue
 		}
 
@@ -571,73 +756,160 @@ func (b *EgressBreaker) RestorePersistedStates(records []EgressPersistedRecord) 
 			probe:    false,
 		}
 		if parsed {
-			if !st.LastSeen.IsZero() {
+			if !st.LastSeen.IsZero() && !st.LastSeen.After(now) {
 				c.lastSeen = st.LastSeen
 			}
-			c.consecutive = st.Consecutive
-			c.lastSuccess = st.LastSuccess
+			c.consecutive = clampInt(st.Consecutive, 0, maxTrackedEventsPerCircuit)
+			if !st.LastSuccess.IsZero() && !st.LastSuccess.After(now) {
+				c.lastSuccess = st.LastSuccess
+			}
 			c.reason = st.Reason
-			c.riskFailures = st.RiskFailures
+			c.riskFailures = clampInt(st.RiskFailures, 0, maxTrackedEventsPerCircuit)
 			c.trippedByRisk = st.TrippedByRisk
-			c.trippedAt = st.TrippedAt
-			c.affectedAccounts = st.AffectedAccounts
-			c.level = st.Level
+			if !st.TrippedAt.IsZero() && !st.TrippedAt.After(now) {
+				c.trippedAt = st.TrippedAt
+			}
+			c.affectedAccounts = clampInt(st.AffectedAccounts, 0, maxTrackedEventsPerCircuit)
+			c.level = clampInt(st.Level, 0, 3)
 			if st.OpenUntil != nil && !st.OpenUntil.IsZero() {
-				c.until = *st.OpenUntil
+				until := *st.OpenUntil
+				if until.After(maxOpenUntil) {
+					until = maxOpenUntil
+				}
+				c.until = until
 			}
 			if len(st.Failures) > 0 {
-				c.failures = make([]egressFailure, len(st.Failures))
-				for i, f := range st.Failures {
-					c.failures[i] = egressFailure{at: f.At, rate: f.Rate}
+				filtered := make([]egressFailure, 0, min(len(st.Failures), maxTrackedEventsPerCircuit))
+				for _, f := range st.Failures {
+					if f.At.IsZero() || f.At.After(now) {
+						continue
+					}
+					filtered = append(filtered, egressFailure{at: f.At, rate: f.Rate})
+				}
+				sort.Slice(filtered, func(i, j int) bool { return filtered[i].at.Before(filtered[j].at) })
+				if len(filtered) > maxTrackedEventsPerCircuit {
+					filtered = filtered[len(filtered)-maxTrackedEventsPerCircuit:]
+				}
+				if len(filtered) > 0 {
+					c.failures = filtered
 				}
 			}
 			if len(st.RiskEvents) > 0 {
-				c.riskEvents = make([]egressAccountEvent, len(st.RiskEvents))
-				for i, ev := range st.RiskEvents {
-					c.riskEvents[i] = egressAccountEvent{accountID: ev.AccountID, at: ev.At}
+				filtered := make([]egressAccountEvent, 0, min(len(st.RiskEvents), maxTrackedEventsPerCircuit))
+				for _, ev := range st.RiskEvents {
+					if ev.At.IsZero() || ev.At.After(now) {
+						continue
+					}
+					filtered = append(filtered, egressAccountEvent{accountID: ev.AccountID, at: ev.At})
+				}
+				sort.Slice(filtered, func(i, j int) bool { return filtered[i].at.Before(filtered[j].at) })
+				if len(filtered) > maxTrackedEventsPerCircuit {
+					filtered = filtered[len(filtered)-maxTrackedEventsPerCircuit:]
+				}
+				if len(filtered) > 0 {
+					c.riskEvents = filtered
 				}
 			}
 			if len(st.RateEvents) > 0 {
-				c.rateEvents = make([]egressAccountEvent, len(st.RateEvents))
-				for i, ev := range st.RateEvents {
-					c.rateEvents[i] = egressAccountEvent{accountID: ev.AccountID, at: ev.At}
+				filtered := make([]egressAccountEvent, 0, min(len(st.RateEvents), maxTrackedEventsPerCircuit))
+				for _, ev := range st.RateEvents {
+					if ev.At.IsZero() || ev.At.After(now) {
+						continue
+					}
+					filtered = append(filtered, egressAccountEvent{accountID: ev.AccountID, at: ev.At})
+				}
+				sort.Slice(filtered, func(i, j int) bool { return filtered[i].at.Before(filtered[j].at) })
+				if len(filtered) > maxTrackedEventsPerCircuit {
+					filtered = filtered[len(filtered)-maxTrackedEventsPerCircuit:]
+				}
+				if len(filtered) > 0 {
+					c.rateEvents = filtered
 				}
 			}
 		}
 
-		if st.SharedRateUntil != nil {
-			c.sharedRateUntil = *st.SharedRateUntil
-		} else if rec.OpenUntil != nil && !rec.OpenUntil.IsZero() && (c.until.IsZero() || rec.OpenUntil.After(c.until)) {
-			c.until = *rec.OpenUntil
+		if st.SharedRateUntil != nil && !st.SharedRateUntil.IsZero() {
+			until := *st.SharedRateUntil
+			if until.After(maxOpenUntil) {
+				until = maxOpenUntil
+			}
+			c.sharedRateUntil = until
+		} else if rec.OpenUntil != nil && !rec.OpenUntil.IsZero() {
+			until := *rec.OpenUntil
+			if until.After(maxOpenUntil) {
+				until = maxOpenUntil
+			}
+			if c.until.IsZero() || until.After(c.until) {
+				c.until = until
+			}
 		}
 		if rec.TrippedByRisk {
 			c.trippedByRisk = true
 		}
 		if rec.AffectedCount > c.affectedAccounts {
-			c.affectedAccounts = rec.AffectedCount
+			c.affectedAccounts = clampInt(rec.AffectedCount, 0, maxTrackedEventsPerCircuit)
 		}
 		if !strings.Contains(key, "|acct:") && c.reason == "shared_rate_limit" && !c.trippedByRisk {
 			c.sharedRateUntil, c.until = c.until, time.Time{}
 			c.reason, c.level = "", 0
 		}
-		directCascade := key == "direct" && (c.trippedByRisk || c.reason == "risk_lock_cascade" || c.reason == "risk_cascade")
-		if directCascade {
+		isSharedKey := !strings.Contains(key, "|acct:")
+		legacyCascadeCleaned := (key == "direct" && (c.trippedByRisk || c.reason == "risk_lock_cascade" || c.reason == "risk_cascade")) ||
+			(isSharedKey && c.reason == "risk_lock_cascade")
+		if legacyCascadeCleaned {
 			c.until, c.trippedAt = time.Time{}, time.Time{}
 			c.reason, c.trippedByRisk, c.level = "", false, 0
 			b.markKeyTouchedLocked(key)
 		}
 
 		c.prune(now, b.window, b.cascadeWindow, b.sharedRateLimitWindow)
-		if directCascade && (b.onStateChange != nil || b.onSequencedStateChange != nil) {
+		if legacyCascadeCleaned && (b.onStateChange != nil || b.onSequencedStateChange != nil) {
 			cleaned = append(cleaned, b.notificationLocked(key, c))
 		}
 		if c.until.IsZero() && c.sharedRateUntil.IsZero() && !c.trippedByRisk && len(c.failures) == 0 && len(c.riskEvents) == 0 && len(c.rateEvents) == 0 {
 			continue
 		}
+		if _, exists := b.circuits[key]; !exists && len(b.circuits) >= maxTrackedEgressCircuits {
+			b.evictOldestCircuitLocked(now)
+			if len(b.circuits) >= maxTrackedEgressCircuits {
+				continue
+			}
+		}
 		b.circuits[key] = c
 		restored++
 	}
 	return restored
+}
+
+func clampInt(v, minVal, maxVal int) int {
+	if v < minVal {
+		return minVal
+	}
+	if v > maxVal {
+		return maxVal
+	}
+	return v
+}
+
+func (b *EgressBreaker) evictOldestCircuitLocked(now time.Time) {
+	oldestKey := ""
+	var oldestSeen time.Time
+	oldestActive := true
+	for k, c := range b.circuits {
+		if c == nil {
+			delete(b.circuits, k)
+			return
+		}
+		active := c.blocks(now)
+		if oldestKey == "" || (!active && oldestActive) || (active == oldestActive && c.lastSeen.Before(oldestSeen)) {
+			oldestKey = k
+			oldestSeen = c.lastSeen
+			oldestActive = active
+		}
+	}
+	if oldestKey != "" {
+		delete(b.circuits, oldestKey)
+	}
 }
 
 func (b *EgressBreaker) Observe(p *EgressPermit, err error) {
@@ -662,8 +934,12 @@ func (b *EgressBreaker) ObserveWithAccount(p *EgressPermit, accountID int64, err
 	if accountID <= 0 {
 		accountID = p.accountID
 	}
-	b.observeLocked(p.circuit, p.key, p.generation, p.probe, p.acctCircuit, p.acctKey, p.acctGeneration, p.acctProbe, accountID, err, category, now)
-	if category > 0 || p.probe || p.acctProbe {
+	sharedChanged, acctChanged := b.observeLocked(
+		p.circuit, p.key, p.generation, p.probe, p.manualBypass,
+		p.acctCircuit, p.acctKey, p.acctGeneration, p.acctProbe, p.acctBypass,
+		accountID, err, category, now,
+	)
+	if category > 0 || p.probe || p.acctProbe || sharedChanged || acctChanged {
 		if p.circuit != nil && b.circuits[p.key] == p.circuit {
 			b.markKeyTouchedLocked(p.key)
 		}
@@ -674,7 +950,7 @@ func (b *EgressBreaker) ObserveWithAccount(p *EgressPermit, accountID int64, err
 	cb := b.onStateChange
 	seqCB := b.onSequencedStateChange
 	var notes []egressStateNotification
-	if (cb != nil || seqCB != nil) && (category > 0 || p.probe || p.acctProbe) {
+	if (cb != nil || seqCB != nil) && (category > 0 || p.probe || p.acctProbe || sharedChanged || acctChanged) {
 		if p.circuit != nil && b.circuits[p.key] == p.circuit {
 			notes = append(notes, b.notificationLocked(p.key, p.circuit))
 		}
@@ -721,7 +997,7 @@ func (b *EgressBreaker) RecordRiskEvent(identity EgressIdentity, err error) {
 		acctGen = acct.generation
 		b.markKeyTouchedLocked(acctKey)
 	}
-	b.observeLocked(c, key, sharedGen, false, acct, acctKey, acctGen, false, identity.AccountID, err, category, now)
+	_, _ = b.observeLocked(c, key, sharedGen, false, false, acct, acctKey, acctGen, false, false, identity.AccountID, err, category, now)
 	cb := b.onStateChange
 	seqCB := b.onSequencedStateChange
 	var notes []egressStateNotification
@@ -799,7 +1075,11 @@ func (b *EgressBreaker) ResetAll() int {
 	return count
 }
 
-func (b *EgressBreaker) observeLocked(shared *egressCircuit, sharedKey string, sharedGen uint64, sharedProbe bool, acct *egressCircuit, acctKey string, acctGen uint64, acctProbe bool, accountID int64, err error, category int, now time.Time) {
+func (b *EgressBreaker) observeLocked(
+	shared *egressCircuit, sharedKey string, sharedGen uint64, sharedProbe, sharedBypass bool,
+	acct *egressCircuit, acctKey string, acctGen uint64, acctProbe, acctBypass bool,
+	accountID int64, err error, category int, now time.Time,
+) (sharedChanged bool, acctChanged bool) {
 	if category == 3 {
 		locked := isAccountLockError(err)
 		if shared != nil && b.circuits[sharedKey] == shared && sharedGen == shared.generation {
@@ -814,9 +1094,6 @@ func (b *EgressBreaker) observeLocked(shared *egressCircuit, sharedKey string, s
 				if sharedProbe {
 					shared.probe = false
 				}
-			case locked:
-				shared.consecutive++
-				tripCircuit(shared, now, b.cascadeCooldown, "risk_lock_cascade", true)
 			case distinct >= b.cascadeThreshold:
 				shared.consecutive++
 				tripCircuit(shared, now, b.cascadeCooldown, "risk_cascade", true)
@@ -839,7 +1116,7 @@ func (b *EgressBreaker) observeLocked(shared *egressCircuit, sharedKey string, s
 			}
 			tripCircuit(acct, now, b.cascadeCooldown, reason, true)
 		}
-		return
+		return false, false
 	}
 
 	if category == 2 && acctKey != "" {
@@ -859,7 +1136,49 @@ func (b *EgressBreaker) observeLocked(shared *egressCircuit, sharedKey string, s
 				shared.probe = false
 			}
 		}
-		return
+		return false, false
+	}
+
+	if category == 0 && err == nil && (sharedBypass || acctBypass) {
+		if sharedBypass {
+			if shared != nil && b.circuits[sharedKey] == shared && sharedGen == shared.generation {
+				shared.lastSeen = now
+				shared.prune(now, b.window, b.cascadeWindow, b.sharedRateLimitWindow)
+				shared.lastSuccess = now
+				if !shared.trippedByRisk && shared.reason == "network" {
+					shared.until = time.Time{}
+					shared.failures = nil
+					shared.consecutive = 0
+					shared.level = 0
+					shared.reason = ""
+					shared.probe = false
+					shared.generation++
+					sharedChanged = true
+				}
+			}
+		} else {
+			b.applyObservation(shared, sharedKey, sharedGen, sharedProbe, err, category, false, now)
+		}
+		if acctBypass {
+			if acct != nil && b.circuits[acctKey] == acct && acctGen == acct.generation {
+				acct.lastSeen = now
+				acct.prune(now, b.window, b.cascadeWindow, b.sharedRateLimitWindow)
+				acct.lastSuccess = now
+				if !acct.trippedByRisk && (!acct.until.IsZero() || acct.reason == "rate_limited" || acct.reason == "network") {
+					acct.until = time.Time{}
+					acct.failures = nil
+					acct.consecutive = 0
+					acct.level = 0
+					acct.reason = ""
+					acct.probe = false
+					acct.generation++
+					acctChanged = true
+				}
+			}
+		} else if acct != nil {
+			b.applyObservation(acct, acctKey, acctGen, acctProbe, err, category, false, now)
+		}
+		return sharedChanged, acctChanged
 	}
 
 	// Transport failures (category 1) indict the shared route; unscoped
@@ -869,6 +1188,7 @@ func (b *EgressBreaker) observeLocked(shared *egressCircuit, sharedKey string, s
 	if acct != nil {
 		b.applyObservation(acct, acctKey, acctGen, acctProbe, err, category, category == 2, now)
 	}
+	return false, false
 }
 
 func tripCircuit(c *egressCircuit, now time.Time, cooldown time.Duration, reason string, byRisk bool) {
@@ -894,20 +1214,16 @@ func tripCircuit(c *egressCircuit, now time.Time, cooldown time.Duration, reason
 func recordAccountEvent(events []egressAccountEvent, accountID int64, now time.Time, window time.Duration) ([]egressAccountEvent, int) {
 	cutoff := now.Add(-window)
 	filtered := events[:0]
-	updated := false
 	for _, ev := range events {
 		if !ev.at.After(cutoff) {
 			continue
 		}
 		if accountID > 0 && ev.accountID == accountID {
-			ev.at = now
-			updated = true
+			continue
 		}
 		filtered = append(filtered, ev)
 	}
-	if !updated {
-		filtered = append(filtered, egressAccountEvent{accountID: accountID, at: now})
-	}
+	filtered = append(filtered, egressAccountEvent{accountID: accountID, at: now})
 	if len(filtered) > maxTrackedEventsPerCircuit {
 		drop := len(filtered) - maxTrackedEventsPerCircuit
 		copy(filtered, filtered[drop:])
@@ -995,10 +1311,12 @@ func (b *EgressBreaker) applyObservation(c *egressCircuit, key string, generatio
 	network, rate := c.counts()
 	if probe || network >= b.threshold || rate >= b.threshold {
 		delays := [...]time.Duration{2 * time.Minute, 5 * time.Minute, 15 * time.Minute}
+		c.level = clampInt(c.level, 0, len(delays))
 		if c.level < len(delays) {
 			c.level++
 		}
-		until := now.Add(delays[c.level-1])
+		idx := clampInt(c.level-1, 0, len(delays)-1)
+		until := now.Add(delays[idx])
 		if c.until.IsZero() || until.After(c.until) {
 			c.until = until
 		}

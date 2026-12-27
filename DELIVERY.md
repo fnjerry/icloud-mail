@@ -1,6 +1,6 @@
 # 安装与交付
 
-官方仓库：<https://github.com/t508708/icloud-mail>。当前版本为 **v0.3.0-rc.9**（预发布候选版），支持 GHCR 多架构镜像（`linux/amd64`、`linux/arm64`）、私人预发布镜像源、源码构建以及 Linux amd64 离线镜像包，完整演进记录见 [更新日志](CHANGELOG.md)。仓库仅包含 Web 控制面板、Go 核心网关、Sidecar 设备边车源码（含上游拉取校验脚本与纯源码独立编译脚本）与 Docker 编排定义，不含任何专有/第三方预编译二进制、真实账号、邮件、密钥、证书或服务器运行数据。许可限制与上游致谢见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
+官方仓库：<https://github.com/t508708/icloud-mail>。当前版本为 **v0.3.0-rc.11**（预发布候选版），支持 GHCR 多架构镜像（`linux/amd64`、`linux/arm64`）、私人预发布镜像源、源码构建以及 Linux amd64 离线镜像包，完整演进记录见 [更新日志](CHANGELOG.md)。仓库仅包含 Web 控制面板、Go 核心网关、Sidecar 设备边车源码（含上游拉取校验脚本与纯源码独立编译脚本）与 Docker 编排定义，不含任何专有/第三方预编译二进制、真实账号、邮件、密钥、证书或服务器运行数据。许可限制与上游致谢见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
 
 ## 1. 标准镜像安装（GHCR / 私有镜像仓库）
 
@@ -20,7 +20,7 @@ curl -fsS http://127.0.0.1:8788/healthz
 
 基础编排默认拉取 `ghcr.io/t508708/icloud-mail:latest` 与 `ghcr.io/t508708/icloud-mail-postgres:latest`。
 - **私人预发布镜像接入**：若使用私有 GitHub/GHCR 仓库做内部预发布，先在宿主机使用具备 `read:packages` 权限的 PAT 执行 `docker login ghcr.io`，再在 `.env` 中通过 `ICLOUD_API_IMAGE` 与 `ICLOUD_API_POSTGRES_IMAGE` 指定私有仓库镜像标签即可拉取启动。
-- **启用原生虚拟设备硬件证明边车（推荐）**：直接执行 `bash scripts/stage-and-build-sidecar.sh --fetch --build`（自动从官方公开上游拉取全部 7 个运行组件并完成逐字节 SHA-256 强校验，同时纯离线编译内置的**纯 Go 开源 NAC 引擎**——基于 Apache-2.0 `fenleon/open-madrid` 纯净室移植，零闭源 NAC 二进制依赖——随后在本地构建 `apple-device-sidecar:local`；若本机 `/opt/icloud-mail-vendor/sidecar` 已有离线资产可直接运行 `--build`；如需从上游开源仓库纯源码编译详见 [`sidecar/apple-device/build-upstream/README.md`](sidecar/apple-device/build-upstream/README.md)），在 `.env` 中配置 `ICLOUD_API_DEVICE_SIDECAR_TOKEN` 后使用叠加编排启动（单挂公开 `dadoum/anisette-v3-server` 会因 Apple 返回 `-29003` 无法完成新设备原生登录初始化）：
+- **启用原生虚拟设备硬件证明边车（推荐）**：直接执行 `bash scripts/stage-and-build-sidecar.sh --fetch --build`（自动从官方公开上游拉取全部 7 个运行组件并完成逐字节 SHA-256 强校验，同时纯离线编译内置的**纯 Go 开源 NAC 引擎**——基于 Apache-2.0 `fenleon/open-madrid` 纯净室移植，零闭源 NAC 二进制依赖，内置 `--worker` 常驻进程池——随后在本地构建 `apple-device-sidecar:local`；若本机 `/opt/icloud-mail-vendor/sidecar` 已有离线资产可直接运行 `--build`；如需从上游开源仓库纯源码编译详见 [`sidecar/apple-device/build-upstream/README.md`](sidecar/apple-device/build-upstream/README.md)），在 `.env` 中配置 `ICLOUD_API_DEVICE_SIDECAR_TOKEN` 后使用叠加编排启动（`compose.sidecar.yaml` 默认仅启动原生 `device-sidecar`；历史 `remote_v3` 账号如需兼容旧 `anisette` 容器可通过 `--profile legacy-anisette` 按需开启，单挂公开 `dadoum/anisette-v3-server` 会因 Apple 返回 `-29003` 无法完成新设备原生登录初始化）：
 - **可选真机 Mac NAC 硬件证明**：在自有真机 Mac 上通过 `OpenBubbles/Mac-Hardware-Info` 导出 `OABS` 硬件导出码，并以只读文件方式挂载进容器（例如 `./.local/nac/mac.oabs:/run/nac/mac.oabs:ro`，宿主机文件需让容器 uid `10002` 可读，如 `chown 10002:10002 && chmod 0600`），通过 `SIDECAR_NAC_OABS_FILE` / `SIDECAR_NAC_OABS_CODE_FILE` 启用（默认 `SIDECAR_NAC_MODE=pure`），避免把敏感数据明文写入环境变量暴露于 `docker inspect`。可用 `SIDECAR_NAC_OABS_ACCOUNT_KEY`（单个或逗号分隔账号 key）显式绑定进程级 OABS 归属账号；留空时默认自动绑定首个成功账号防串号，多账号共享需显式开启 `NAC_ALLOW_SHARED_HARDWARE_FALLBACK=1` 或使用 `SIDECAR_NAC_HARDWARE_FILE` 硬件池。需客观注意：Apple 服务端校验真实 Mac 出厂硬件资格，且单台设备免费 iCloud 激活名额约 3 个上限，开源软件无法突破该硬件配额约束。
 
 ```sh
@@ -82,8 +82,8 @@ docker compose -f compose.yaml -f compose.sidecar.yaml up -d --wait
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS
-unzip icloud-mail-v0.3.0-rc.9-linux-amd64.zip
-cd icloud-mail-v0.3.0-rc.9
+unzip icloud-mail-v0.3.0-rc.11-linux-amd64.zip
+cd icloud-mail-v0.3.0-rc.11
 cp -n .env.example .env
 chmod 600 .env
 docker load -i images/linux-amd64.tar.gz
@@ -91,6 +91,18 @@ docker compose -f compose.yaml -f compose.offline.yaml up -d --no-build --pull n
 ```
 
 ## 发布记录
+
+### v0.3.0-rc.11（2026-12-26 · 预发布候选版）
+
+- **运行期零空转 PostgreSQL 治理、HOT 写放大根治与全控制台 SLA 提速**：清理 5 个伤 HOT/冗余索引并落地启动热表统计自检与按需 `ANALYZE`，生产实测 `account_runtime_leases` HOT 更新率由 `0.35%` 跃升至 `100.00%`、`apple_aps_devices` HOT 率 `100.00%`、`pool_members` 与 `apple_family_snapshots` 稳态零扫表/零无效覆盖写；全面重构 `autocreate` / `webhook` / 邮箱池维护 / 后台任务循环为事件驱动零空转调度并自动清理停用账号僵尸非心跳任务；将管理台聚合统计与 SLA 计算下推 PostgreSQL，消除仪表盘、审计日志与账号列表热路径卡顿，并强化前端超时分层、SWR 去重与详情页交互体验。
+- **Apple 原生协议、Sidecar 原子发布与收件/认证全栈修复**：新增 `apple_aps_devices.rotation_reregister_pending` 持久化状态与设备操作许可原子协同，根治 APS 证书强续期竞态、解绑后误重注册与保活报错覆写；强化 Sidecar `force_renew` / `restore_snapshot` 目录 `fsync` 故障自动隔离机制；修复 Store 204/2FA 重签、首次 `DiscoverPhones` 201 空 `Continuation` 冷却与 `!hasLiveGSA` 且无受信设备时残留旧 SMS 挑战问题；修复 GSA 密码/凭据错误真实透传、原生 Delegate `MOBILEME_STATUS_1` / 未激活 / 分区错诊断与自动同意条款及分区自愈；修复 Apple 尾置 `X-ICLOUD-HME` 头丢失、IMAP 503 抢占分流与人工通道优先解阻，并根治此前批量加固引入的 18 项真实业务误拦截故障。
+- **主号与子号批量新增/批量删除闭环**：新增管理端与前端中英双语主号/子号批量创建与批量删除能力，集成 RBAC 权限门禁、受控并发、代理地理探测复用与防封护栏，同步更新 [docs/openapi.yaml](docs/openapi.yaml)。
+
+### v0.3.0-rc.10（2026-12-25 · 预发布候选版）
+
+- **全仓顶级工程打磨与 87 条 Issues 全面根治（非测试代码净减 8,300+ 行，全链路 10x~100x 性能重构与 Native-First 原生设备化）**：清零跨租户 Intent 隔离、长轮询准入前移防意图/租约泄漏、永久封号 `NULL` 语义、独立代理与 NAC fail-closed、急停联断 APS/IMAP、`mailboxCoreWriteSQL` 词法分词、`SAPSignerPool` 冷启动模式隔离、`.so` SHA-256 强校验与前端切号竞态等深水区漏洞；落地连接池与 TLS 会话复用、16 分片 64MB EML 预览 LRU、`singleflight` 健康聚合、Seqlock SSE 鉴权、收件箱 `EXISTS` 短路与可选 `pg_trgm` 索引、`nac-signer --worker` 常驻进程池及前端单实例 `MutationObserver` / O(1) i18n / 滚动期折射剥离；新建虚拟设备统一 v3 / `sidecar_adi` / macOS 15.x，`compose.sidecar.yaml` 将旧 `anisette` 移入 `legacy-anisette` profile；同步根治 `#4`～`#90` 全部有效安全与稳定性 Issues。
+- **全仓本地限流、出口熔断与风控冷却机制统一根治（消除 `503 EGRESS_CIRCUIT_OPEN` 共享代理连坐与误冻/误拦）**：彻底移除 `EgressBreaker` 单号锁号一步连坐共享代理出口（`risk_lock_cascade`）的错误逻辑，仅隔离该异常账号自身，并在启动恢复阶段自动清洗所有共享出口遗留的 `risk_lock_cascade` 脏熔断记录与历史 `frozen_unsupported_device` 误冻记录；重构手动交互旁路机制（独立 `manualBypass`/`acctBypass` 不抢占后台半开探针、不受 1024 槽位上限阻断、手动打通仅清理非风控网络/单号冷却并严格保留共享限频且带序号持久化），消除 `guardEgress` 中间 429 污染成功态（移除 `replaceOnNil`）与 17ms 双重风控记账，停止将 `409 UNSUPPORTED_DEVICE` 误冻结 72 小时并豁免手动高敏节流。
+- **手动交互边界隔离、后台自动登录路由分桶、家庭组 SQL 崩溃修复与精确错误透出**：管理端中间件精准对写请求与 `?refresh=1/true` 注入手动豁免（普通只读 `GET` 不误标），全部异步/批量执行器入口统一 `WithoutManualEgress` 剥离防止批任务穿透防线；将后台自动登录 429 冷却由全局单锁重构为按代理出口 `routeKey` 隔离并在抢占并发槽前等待，手动按需登录通过 `BypassBackoff` 穿透历史退避且保留失败计数；重写 `store.ListFamilyGroupAccountIDs` 查询真实 `members_json` 列彻底消除 `SQLSTATE 42703` 并强制 SHA-256 脱敏 `family:<hex16>` 指纹；打通单号手动同步穿透自身自愈隔离（保护共享收件器所有者且成功后自动恢复）；全量防封/熔断/冷却响应补齐 `Retry-After` 头、结构化原因与剩余秒数，前端优先展示后端精确中文提示。
 
 ### v0.3.0-rc.9（2026-12-25 · 预发布候选版）
 

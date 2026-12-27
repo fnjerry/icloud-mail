@@ -1,10 +1,12 @@
 package mail
 
 import (
+	"container/heap"
 	"context"
 	"errors"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	imap "github.com/emersion/go-imap/v2"
@@ -12,7 +14,105 @@ import (
 	"icloud-api/internal/domain"
 )
 
-const demandAliasUIDWindow = 4096
+const (
+	demandAliasUIDWindow  = 4096
+	maxJunkMailboxEntries = 4096
+)
+
+type junkCacheKey struct {
+	accountID     int64
+	host          string
+	username      string
+	targetAliasID int64
+}
+
+type junkCacheEntry struct {
+	mailboxName string
+	uidValidity uint32
+	lastUID     uint32
+	updatedAt   time.Time
+}
+
+type junkCacheItem struct {
+	key       junkCacheKey
+	entry     junkCacheEntry
+	heapIndex int
+}
+
+type junkCacheMinHeap []*junkCacheItem
+
+func (h junkCacheMinHeap) Len() int { return len(h) }
+func (h junkCacheMinHeap) Less(i, j int) bool {
+	return h[i].entry.updatedAt.Before(h[j].entry.updatedAt)
+}
+func (h junkCacheMinHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].heapIndex = i
+	h[j].heapIndex = j
+}
+func (h *junkCacheMinHeap) Push(x any) {
+	item := x.(*junkCacheItem)
+	item.heapIndex = len(*h)
+	*h = append(*h, item)
+}
+func (h *junkCacheMinHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	old[n-1] = nil
+	item.heapIndex = -1
+	*h = old[:n-1]
+	return item
+}
+
+type junkMailboxCache struct {
+	mu      sync.Mutex
+	entries map[junkCacheKey]*junkCacheItem
+	order   junkCacheMinHeap
+}
+
+func (c *junkMailboxCache) get(key junkCacheKey) (junkCacheEntry, bool) {
+	if c == nil {
+		return junkCacheEntry{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		return junkCacheEntry{}, false
+	}
+	item, ok := c.entries[key]
+	if !ok {
+		return junkCacheEntry{}, false
+	}
+	return item.entry, true
+}
+
+func (c *junkMailboxCache) set(key junkCacheKey, entry junkCacheEntry) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[junkCacheKey]*junkCacheItem)
+	}
+	if item, exists := c.entries[key]; exists {
+		item.entry = entry
+		heap.Fix(&c.order, item.heapIndex)
+		return
+	}
+	for len(c.entries) >= maxJunkMailboxEntries && len(c.order) > 0 {
+		oldest := heap.Pop(&c.order).(*junkCacheItem)
+		delete(c.entries, oldest.key)
+	}
+	item := &junkCacheItem{
+		key:       key,
+		entry:     entry,
+		heapIndex: -1,
+	}
+	heap.Push(&c.order, item)
+	c.entries[key] = item
+}
 
 type junkArchiveKey struct{}
 type junkPublisher func(context.Context, domain.Account, []domain.Alias, domain.MailboxSyncResult, time.Time) error
@@ -58,19 +158,59 @@ func junkArchiveValidity(inbox, junk uint32) (uint32, bool) {
 func archiveRecentJunk(ctx context.Context, client *imapclient.Client, account, observed domain.Account, aliases []domain.Alias,
 	addresses map[string][]int64, host string, inbox domain.IMAPSyncState, settings fetchSettings, publish junkPublisher,
 ) error {
-	name, err := junkMailbox(client)
-	if err != nil {
-		return err
+	cacheKey := junkCacheKey{
+		accountID:     account.ID,
+		host:          strings.ToLower(strings.TrimSpace(host)),
+		username:      strings.ToLower(strings.TrimSpace(account.IMAPUsername)),
+		targetAliasID: settings.targetAliasID,
 	}
-	box, err := client.Select(name, &imap.SelectOptions{ReadOnly: true}).Wait()
-	if err != nil {
-		var status *imap.Error
-		if errors.As(err, &status) && status.Type == imap.StatusResponseTypeNo {
-			return nil
+	cached, hasCached := settings.junkCache.get(cacheKey)
+	var name string
+	var box *imap.SelectData
+	var err error
+	if hasCached && cached.mailboxName != "" {
+		name = cached.mailboxName
+		box, err = client.Select(name, &imap.SelectOptions{ReadOnly: true}).Wait()
+		if err != nil {
+			var status *imap.Error
+			if errors.As(err, &status) && status.Type == imap.StatusResponseTypeNo {
+				// Cached mailbox name disappeared or was renamed; clear stale cursor identity
+				// before LIST discovery so a newly discovered mailbox with a matching
+				// UIDVALIDITY never inherits an old lastUID cursor.
+				box, err, name = nil, nil, ""
+				hasCached = false
+				cached = junkCacheEntry{}
+			} else {
+				return err
+			}
 		}
-		return err
+	}
+	if box == nil {
+		name, err = junkMailbox(client)
+		if err != nil {
+			return err
+		}
+		box, err = client.Select(name, &imap.SelectOptions{ReadOnly: true}).Wait()
+		if err != nil {
+			var status *imap.Error
+			if errors.As(err, &status) && status.Type == imap.StatusResponseTypeNo {
+				return nil
+			}
+			return err
+		}
 	}
 	if box == nil || box.NumMessages == 0 || box.UIDNext <= 1 {
+		settings.junkCache.set(cacheKey, junkCacheEntry{
+			mailboxName: name,
+			uidValidity: func() uint32 {
+				if box != nil {
+					return box.UIDValidity
+				}
+				return 0
+			}(),
+			lastUID:   0,
+			updatedAt: inbox.UpdatedAt,
+		})
 		return nil
 	}
 	validity, ok := junkArchiveValidity(inbox.UIDValidity, box.UIDValidity)
@@ -78,6 +218,15 @@ func archiveRecentJunk(ctx context.Context, client *imapclient.Client, account, 
 		return errors.New("ambiguous Junk UID generation")
 	}
 	upper := uint32(box.UIDNext - 1)
+	if hasCached && cached.uidValidity == box.UIDValidity && cached.lastUID >= upper {
+		settings.junkCache.set(cacheKey, junkCacheEntry{
+			mailboxName: name,
+			uidValidity: box.UIDValidity,
+			lastUID:     upper,
+			updatedAt:   inbox.UpdatedAt,
+		})
+		return nil
+	}
 	since := inbox.UpdatedAt.Add(-settings.activeRecentWindow)
 	criteria := imap.SearchCriteria{}
 	if settings.targetAliasAddress != "" {
@@ -85,6 +234,9 @@ func archiveRecentJunk(ctx context.Context, client *imapclient.Client, account, 
 	}
 	var set imap.UIDSet
 	last := upper - min(upper, demandAliasUIDWindow)
+	if hasCached && cached.uidValidity == box.UIDValidity && cached.lastUID > last && cached.lastUID < upper {
+		last = cached.lastUID
+	}
 	set.AddRange(imap.UID(last+1), imap.UID(upper))
 	criteria.UID = []imap.UIDSet{set}
 	criteria.Since = since.AddDate(0, 0, -1)
@@ -93,10 +245,25 @@ func archiveRecentJunk(ctx context.Context, client *imapclient.Client, account, 
 		return err
 	}
 	uids, err := validateArchiveUIDSearch(data.AllUIDs(), last, upper)
-	if err != nil || len(uids) == 0 {
+	if err != nil {
 		return err
 	}
-	uids = uids[max(0, len(uids)-settings.maxIncrementalCandidates):]
+	if len(uids) == 0 {
+		settings.junkCache.set(cacheKey, junkCacheEntry{
+			mailboxName: name,
+			uidValidity: box.UIDValidity,
+			lastUID:     upper,
+			updatedAt:   inbox.UpdatedAt,
+		})
+		return nil
+	}
+	nextCursor := upper
+	if settings.maxIncrementalCandidates > 0 && len(uids) > settings.maxIncrementalCandidates {
+		// Consume the oldest contiguous batch first and advance cursor only to
+		// the highest consumed UID so earlier candidates are never skipped.
+		uids = uids[:settings.maxIncrementalCandidates]
+		nextCursor = uids[len(uids)-1]
+	}
 	candidates, err := fetchArchiveCandidateHeaders(client, uids, addresses, account, settings)
 	if err != nil {
 		return err
@@ -112,7 +279,7 @@ func archiveRecentJunk(ctx context.Context, client *imapclient.Client, account, 
 		return err
 	}
 	result := domain.MailboxSyncResult{State: domain.IMAPSyncState{
-		AccountID: account.ID, UIDValidity: validity, LastUID: upper, UpdatedAt: inbox.UpdatedAt,
+		AccountID: account.ID, UIDValidity: validity, LastUID: nextCursor, UpdatedAt: inbox.UpdatedAt,
 	}}
 	defer func() {
 		for _, message := range messages {
@@ -126,10 +293,18 @@ func archiveRecentJunk(ctx context.Context, client *imapclient.Client, account, 
 			result.ArchivedMessages = append(result.ArchivedMessages, message)
 		}
 	}
-	if len(result.ArchivedMessages) == 0 {
-		return nil
+	if len(result.ArchivedMessages) > 0 {
+		if err := publish(ctx, observed, aliases, result, inbox.UpdatedAt); err != nil {
+			return err
+		}
 	}
-	return publish(ctx, observed, aliases, result, inbox.UpdatedAt)
+	settings.junkCache.set(cacheKey, junkCacheEntry{
+		mailboxName: name,
+		uidValidity: box.UIDValidity,
+		lastUID:     nextCursor,
+		updatedAt:   inbox.UpdatedAt,
+	})
+	return nil
 }
 
 func aliasRecipientSearch(address, host string) imap.SearchCriteria {

@@ -38,6 +38,10 @@ func newSelfHealTestHarness(now time.Time) *selfHealTestHarness {
 	conn := &stubConn{}
 	conn.queryFn = func(query string, args []driver.NamedValue) (driver.Rows, error) {
 		switch {
+		case strings.Contains(query, "to_regclass") && len(args) == 1 && args[0].Value == "app_metadata":
+			return &stubRows{cols: []string{"exists"}, data: [][]driver.Value{{true}}}, nil
+		case strings.Contains(query, "SELECT value FROM app_metadata WHERE name"):
+			return &stubRows{cols: []string{"value"}}, nil
 		case strings.Contains(query, "SELECT updated_at FROM accounts"):
 			return &stubRows{cols: []string{"updated_at"}, data: [][]driver.Value{{timestamp(h.now)}}}, nil
 		case strings.Contains(query, "SELECT enabled FROM accounts"):
@@ -696,5 +700,48 @@ func TestClaimScheduledAppleCreationAttemptBlocksIsolatedAndAllowsManual(t *test
 				t.Fatalf("non-scheduled ClaimAppleCreationAttempt(state=%q) must not be blocked, got %v", tc.state, err)
 			}
 		})
+	}
+}
+
+func TestSelfHealNetworkTimeoutsAndResetsEnterQuarantine(t *testing.T) {
+	for _, tc := range []struct {
+		message  string
+		wantCode string
+	}{
+		{"read tcp 10.0.0.1:43210->17.1.2.3:993: i/o timeout", "network_timeout"},
+		{"connect IMAP imap.mail.icloud.com.cn:993: context deadline exceeded", "network_timeout"},
+		{"connect IMAP imap.mail.icloud.com.cn:993: EOF", "network_error"},
+		{"EOF", "network_error"},
+		{"read tcp 10.0.0.1:43210->17.1.2.3:993: unexpected EOF", "network_error"},
+		{"read tcp 10.0.0.1:43210->17.1.2.3:993: read: connection reset by peer", "network_error"},
+		{"write tcp 10.0.0.1:43210->17.1.2.3:993: write: broken pipe", "network_error"},
+		{"part thereof failed without network error", ""},
+		{"upstream dial tcp reset", ""},
+	} {
+		if got := SelfHealErrorCode(tc.message); got != tc.wantCode {
+			t.Errorf("SelfHealErrorCode(%q) = %q, want %q", tc.message, got, tc.wantCode)
+		}
+	}
+
+	ctx := context.Background()
+	now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	h := newSelfHealTestHarness(now)
+	defer h.close()
+
+	for i := 1; i <= SelfHealErrorThreshold; i++ {
+		now = now.Add(10 * time.Second)
+		h.now = now
+		if err := h.store.ObserveAccountSelfHeal(ctx, 42, "read tcp 10.0.0.1:993: i/o timeout", now); err != nil {
+			t.Fatalf("observe %d: %v", i, err)
+		}
+	}
+	if h.row.State != "quarantined" {
+		t.Fatalf("expected 3 consecutive i/o timeouts to quarantine account, got state=%q errors=%d code=%q", h.row.State, h.row.ConsecutiveErrors, h.row.LastErrorCode)
+	}
+	if h.row.LastErrorCode != "network_timeout" {
+		t.Fatalf("LastErrorCode = %q, want network_timeout", h.row.LastErrorCode)
+	}
+	if h.row.NextProbeAt == nil || !h.row.NextProbeAt.Equal(now.Add(5*time.Minute)) {
+		t.Fatalf("unexpected NextProbeAt after quarantine: %v", h.row.NextProbeAt)
 	}
 }

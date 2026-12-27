@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -23,17 +25,20 @@ import (
 )
 
 const (
-	storeLoginURL               = "https://auth.itunes.apple.com/auth/v1/native/fast/"
-	storeMaxRetryAttempts       = 4
+	storeLoginURL = "https://auth.itunes.apple.com/auth/v1/native/fast/"
+	// Default to a single attempt (no automatic password/2FA retries) to avoid
+	// burning one-time 6-digit codes or triggering Apple account lockout.
+	storeMaxRetryAttempts    = 1
+	storeMaxRetryAttemptsCap = 2
 	// Configurator/2.21 causes Apple bag.xml?ix=6 to return auth.itunes.apple.com/auth/v1/native,
 	// which rejects legacy password+6-digit auto-2FA submissions with AMD-Action:authenticate:SP.
 	// Configurator/2.18 aligns with device_persona.go and routes through buy.itunes.apple.com.
-	storeConfigurator221Product = "Configurator/2.18"
+	storeConfiguratorProduct = "Configurator/2.18"
 )
 
 var (
-	storeLoginAgent   = personaStoreUserAgent(domain.DevicePersona{}, storeConfigurator221Product)
-	storeAgent        = personaStoreUserAgent(domain.DevicePersona{}, storeConfigurator221Product)
+	storeLoginAgent   = personaStoreUserAgent(domain.DevicePersona{}, storeConfiguratorProduct)
+	storeAgent        = personaStoreUserAgent(domain.DevicePersona{}, storeConfiguratorProduct)
 	ErrStoreTwoFactor = errors.New("STORE_TWO_FACTOR_REQUIRED")
 	ErrStoreExpired   = errors.New("STORE_SESSION_EXPIRED")
 	ErrStoreRejected  = errors.New("STORE_UPSTREAM_REJECTED")
@@ -54,13 +59,20 @@ type StoreFrameworkState struct {
 	UpdatedAt           time.Time `json:"updated_at,omitempty"`
 }
 
-// StoreConfigurator221UserAgent builds the unified Configurator Store User-Agent aligned to persona.
-func StoreConfigurator221UserAgent(persona domain.DevicePersona) string {
-	return personaStoreUserAgent(persona, storeConfigurator221Product)
+// StoreConfiguratorUserAgent builds the unified Configurator Store User-Agent aligned to persona.
+func StoreConfiguratorUserAgent(persona domain.DevicePersona) string {
+	return personaStoreUserAgent(persona, storeConfiguratorProduct)
 }
 
-func applyStoreConfigurator221Headers(req *http.Request, persona domain.DevicePersona) {
-	req.Header.Set("User-Agent", StoreConfigurator221UserAgent(persona))
+func storePersonaOSVersion(persona domain.DevicePersona) string {
+	if v := strings.TrimSpace(persona.HardwareProfile.OSVersion); v != "" {
+		return v
+	}
+	return defaultDeviceHardwareProfile().OSVersion
+}
+
+func applyStoreConfiguratorHeaders(req *http.Request, persona domain.DevicePersona) {
+	req.Header.Set("User-Agent", StoreConfiguratorUserAgent(persona))
 	req.Header.Set("Accept", "*/*")
 	req.Header.Set("X-Apple-Client-Application", "Configurator")
 	if req.Header.Get("Accept-Language") == "" {
@@ -122,6 +134,41 @@ func (t storeRetryTransport) RoundTrip(req *http.Request) (*http.Response, error
 	return resp, err
 }
 
+func isStorePreSendDialError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var netErr *net.OpError
+	if errors.As(err, &netErr) {
+		return strings.EqualFold(netErr.Op, "dial")
+	}
+	return false
+}
+
+// storeReadAuth executes a single Store authentication request without hidden
+// transport-level replay and reports whether failure occurred before send (dial).
+func storeReadAuth(client *http.Client, req *http.Request) ([]byte, http.Header, int, bool, error) {
+	local := *client
+	if local.Transport == nil {
+		local.Transport = http.DefaultTransport
+	}
+	local.Transport = storeRetryTransport{local.Transport}
+	resp, err := local.Do(req)
+	if err != nil {
+		if ctxErr := req.Context().Err(); ctxErr != nil {
+			return nil, nil, 0, false, ctxErr
+		}
+		return nil, nil, 0, isStorePreSendDialError(err), ErrUpstreamService
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxPlusBody+1))
+	if err != nil || len(body) > maxPlusBody {
+		clear(body)
+		return nil, resp.Header, resp.StatusCode, false, ErrUpstreamService
+	}
+	return body, resp.Header, resp.StatusCode, false, nil
+}
+
 func storeRead(client *http.Client, req *http.Request) ([]byte, http.Header, int, error) {
 	local := *client
 	if local.Transport == nil {
@@ -156,25 +203,27 @@ func storeAuthenticationResult(identity StoreIdentity, attempts int, err error) 
 }
 
 type StoreClient struct {
-	Persona              domain.DevicePersona
-	http                 *http.Client
-	BeforeWrite          func(context.Context) error
-	AnisetteHeaders      func(context.Context) (map[string]string, error)
-	SAPSigner            func(context.Context, string, StoreSAPBag, []byte) (string, error)
-	MaxRetryAttempts     int // Nonpositive values use four routing attempts; capped at thirty-two.
-	Configurator221      bool
-	sapBag               *StoreSAPBag
-	sapBagGUID           string
-	redeemLandingPage    string
-	lastAuthHost         string
-	compatibilityGUID    string
-	lastAppAdamID        string
-	lastAppExtVrsID      string
-	retryBackoff         func(attempt int) time.Duration
-	cookies              []domain.AppleStoreCookie
-	TransportName        string
-	PurchaseWriteTracing bool
-	AcceptLatestTerms    bool
+	Persona                   domain.DevicePersona
+	http                      *http.Client
+	BeforeWrite               func(context.Context) error
+	AnisetteHeaders           func(context.Context) (map[string]string, error)
+	SAPSigner                 func(context.Context, string, StoreSAPBag, []byte) (string, error)
+	MaxRetryAttempts          int // Nonpositive defaults to 1 (no auto-retry). Capped at 2 for pre-send dial errors on password auth only; 6-digit 2FA submissions never retry to avoid account lockout.
+	ConfiguratorProfileActive bool
+	sapBag                    *StoreSAPBag
+	sapBagGUID                string
+	redeemLandingPage         string
+	lastAuthHost              string
+	compatibilityGUID         string
+	establishedAuthEndpoint   string
+	establishedAuthGUID       string
+	lastAppAdamID             string
+	lastAppExtVrsID           string
+	retryBackoff              func(attempt int) time.Duration
+	cookies                   []domain.AppleStoreCookie
+	TransportName             string
+	PurchaseWriteTracing      bool
+	AcceptLatestTerms         bool
 }
 
 // Store cookies without an explicit path apply to the whole Store session.
@@ -205,8 +254,13 @@ func NewStoreClient(transport http.RoundTripper, timeout time.Duration) *StoreCl
 }
 
 func (c *StoreClient) Close() {
-	c.http.CloseIdleConnections()
-	c.http.Jar = nil
+	if c == nil {
+		return
+	}
+	if c.http != nil {
+		closeIdleIfUnpooled(c.http, nil)
+		c.http.Jar = nil
+	}
 	clear(c.cookies)
 	c.cookies = nil
 	c.sapBag = nil
@@ -214,6 +268,8 @@ func (c *StoreClient) Close() {
 	c.redeemLandingPage = ""
 	c.lastAuthHost = ""
 	c.compatibilityGUID = ""
+	c.establishedAuthEndpoint = ""
+	c.establishedAuthGUID = ""
 	c.lastAppAdamID = ""
 	c.lastAppExtVrsID = ""
 	c.AnisetteHeaders = nil
@@ -228,8 +284,8 @@ func (c *StoreClient) ExportFrameworkState(guid string) StoreFrameworkState {
 		LastAuthHost:      c.lastAuthHost,
 		UpdatedAt:         time.Now().UTC(),
 	}
-	if c.Configurator221 {
-		state.ConfiguratorProfile = storeConfigurator221Product
+	if c.ConfiguratorProfileActive {
+		state.ConfiguratorProfile = storeConfiguratorProduct
 	}
 	if c.sapBag != nil && (guid == "" || c.sapBagGUID == "" || c.sapBagGUID == guid) {
 		state.BagAuthEndpoint = c.sapBag.AuthEndpoint
@@ -277,8 +333,8 @@ func (c *StoreClient) RestoreFrameworkState(state StoreFrameworkState) {
 			c.lastAuthHost = host
 		}
 	}
-	if !legacyConfigurator221 && state.ConfiguratorProfile == storeConfigurator221Product {
-		c.Configurator221 = true
+	if !legacyConfigurator221 && state.ConfiguratorProfile == storeConfiguratorProduct {
+		c.ConfiguratorProfileActive = true
 	}
 }
 
@@ -315,6 +371,14 @@ func storeOriginatingSystem(header http.Header) string {
 	}
 }
 
+func (c *StoreClient) signStoreSAP(ctx context.Context, guid string, bag StoreSAPBag, body []byte) (string, error) {
+	if c == nil || c.SAPSigner == nil {
+		return "", ErrUpstreamService
+	}
+	signCtx := withStoreSAPSignContext(ctx, StoreConfiguratorUserAgent(c.Persona), storePersonaOSVersion(c.Persona))
+	return c.SAPSigner(signCtx, guid, bag, body)
+}
+
 func (c *StoreClient) authenticationHeaders(ctx context.Context, guid string, body []byte) (http.Header, error) {
 	fail := func(stage string) (http.Header, error) {
 		if err := ctx.Err(); err != nil {
@@ -347,7 +411,7 @@ func (c *StoreClient) authenticationHeaders(ctx context.Context, guid string, bo
 			}
 			c.sapBag, c.sapBagGUID = &bag, guid
 		}
-		signature, err := c.SAPSigner(ctx, guid, *c.sapBag, body)
+		signature, err := c.signStoreSAP(ctx, guid, *c.sapBag, body)
 		if err != nil || !validStoreSAPSignature(signature) {
 			return fail("auth_sap")
 		}
@@ -376,10 +440,6 @@ func validStoreGUID(guid string) bool {
 
 // StoreGUIDValid accepts a canonical six-byte unicast Store device identifier.
 func StoreGUIDValid(guid string) bool { return validStoreGUID(guid) }
-
-func storeLoginBody(email, guid string, password, code []byte) ([]byte, error) {
-	return storeLoginBodyWithAttempt(email, guid, password, code, 1)
-}
 
 func storeLoginBodyWithAttempt(email, guid string, password, code []byte, attempt int) ([]byte, error) {
 	if attempt < 1 {
@@ -423,21 +483,6 @@ func storeRetryBackoff(attempt int) time.Duration {
 	minDelay := base * 3 / 4
 	span := base / 2
 	return minDelay + cryptoRandDuration(span+1)
-}
-
-func isStoreWAFOrHTMLResponse(status int, header http.Header, raw []byte) bool {
-	if status == http.StatusForbidden {
-		return true
-	}
-	if strings.Contains(strings.ToLower(header.Get("Content-Type")), "text/html") {
-		return true
-	}
-	lower := bytes.ToLower(raw)
-	return bytes.Contains(lower, []byte("<html")) ||
-		bytes.Contains(lower, []byte("<!doctype html")) ||
-		bytes.Contains(lower, []byte("access denied")) ||
-		bytes.Contains(lower, []byte("cloudflare")) ||
-		bytes.Contains(lower, []byte("akamai"))
 }
 
 // Preserve the reference login bytes while rejecting invalid XML 1.0 text.
@@ -491,7 +536,7 @@ func storeResponseCookies(header http.Header) []domain.AppleStoreCookie {
 		}
 		domainName := strings.ToLower(strings.TrimPrefix(c.Domain, "."))
 		switch domainName {
-		case "", "apple.com", "itunes.apple.com", "auth.itunes.apple.com", "speedysub.itunes.apple.com":
+		case "", "apple.com", "itunes.apple.com", "auth.itunes.apple.com", "finance-app.itunes.apple.com", "speedysub.itunes.apple.com":
 		default:
 			if !validStoreHTTPURL(&url.URL{Scheme: "https", Host: domainName, Path: "/WebObjects/MZFinance.woa/wa/authenticate"}) {
 				continue
@@ -545,13 +590,18 @@ func (c *StoreClient) Authenticate(ctx context.Context, email, guid string, pass
 	if attempts <= 0 {
 		attempts = storeMaxRetryAttempts
 	}
-	attempts = min(attempts, 32)
+	attempts = min(attempts, storeMaxRetryAttemptsCap)
+	if len(code) != 0 {
+		// Never automatically retry a 6-digit 2FA verification code.
+		attempts = 1
+	}
 	sends := 0
 	var trace storeRouteTrace
-	edgeReplies, compatibilityAttempts := 0, 0
 	compatibility := len(code) != 0 && c.compatibilityGUID == guid
 	if len(code) == 0 {
 		c.compatibilityGUID = ""
+		c.establishedAuthEndpoint = ""
+		c.establishedAuthGUID = ""
 	}
 	var headers http.Header
 	for attempt := 0; attempt < attempts; attempt++ {
@@ -593,7 +643,7 @@ func (c *StoreClient) Authenticate(ctx context.Context, email, guid string, pass
 					}
 					c.sapBag, c.sapBagGUID = &bag, guid
 				}
-				sig, signErr := c.SAPSigner(ctx, guid, *c.sapBag, attemptBody)
+				sig, signErr := c.signStoreSAP(ctx, guid, *c.sapBag, attemptBody)
 				if signErr != nil || !validStoreSAPSignature(sig) {
 					clear(attemptBody)
 					if ctxErr := ctx.Err(); ctxErr != nil {
@@ -605,27 +655,25 @@ func (c *StoreClient) Authenticate(ctx context.Context, email, guid string, pass
 			}
 			requestHeaders = updated
 		}
-		if compatibility {
-			compatibilityAttempts++
-		}
 		trace.sawValidRedirect = false
-		identity, retry, sent, err := c.authenticateOnceMode(ctx, guid, attemptBody, requestHeaders, len(code) != 0, &trace, compatibility)
+		identity, retry, sent, usedCompat, finalEndpoint, err := c.authenticateOnceMode(ctx, guid, attemptBody, requestHeaders, len(code) != 0, &trace, compatibility)
 		clear(attemptBody)
 		sends += sent
-		if compatibility && errors.Is(err, ErrStoreTwoFactor) {
-			c.compatibilityGUID = guid
-		}
-		if retry && !compatibility && c.SAPSigner != nil && c.sapBag != nil && c.sapBag.AuthEndpoint != "" && c.sapBag.AuthEndpoint != storeLoginURL {
-			if trace.sawValidRedirect {
-				edgeReplies = 0
-			} else {
-				edgeReplies++
-				if edgeReplies >= 3 {
-					compatibility = true
-				}
+		if errors.Is(err, ErrStoreTwoFactor) {
+			if usedCompat {
+				c.compatibilityGUID = guid
+				c.establishedAuthEndpoint = ""
+				c.establishedAuthGUID = ""
+			} else if len(code) == 0 && validStoreAuthURL(finalEndpoint) {
+				c.establishedAuthEndpoint = finalEndpoint
+				c.establishedAuthGUID = guid
 			}
+		} else if err == nil {
+			c.compatibilityGUID = ""
+			c.establishedAuthEndpoint = ""
+			c.establishedAuthGUID = ""
 		}
-		if !retry || attempt+1 == attempts || compatibilityAttempts >= 4 {
+		if !retry || attempt+1 == attempts {
 			if err != nil {
 				var upstream *StoreUpstreamError
 				if errors.As(err, &upstream) && upstream.RouteSummary == "" {
@@ -685,7 +733,7 @@ func (t *storeRouteTrace) summary() string {
 	return strings.Join(parts, ",")
 }
 
-func (c *StoreClient) authenticateOnceMode(ctx context.Context, guid string, body []byte, headers http.Header, verifying bool, trace *storeRouteTrace, compatibility bool) (identity StoreIdentity, retry bool, sends int, resultErr error) {
+func (c *StoreClient) authenticateOnceMode(ctx context.Context, guid string, body []byte, headers http.Header, verifying bool, trace *storeRouteTrace, compatibility bool) (identity StoreIdentity, retry bool, sends int, usedCompatibility bool, finalEndpoint string, resultErr error) {
 	stage := "auth_password"
 	if verifying {
 		stage = "auth_code"
@@ -703,39 +751,48 @@ func (c *StoreClient) authenticateOnceMode(ctx context.Context, guid string, bod
 	endpoint := storeLoginURL
 	redirects := 0
 	redirectedToLegacy := false
+	compatFallbackUsed := false
 	if c.SAPSigner != nil && c.sapBag != nil && c.sapBag.AuthEndpoint != "" {
 		endpoint = c.sapBag.AuthEndpoint
+	}
+	if verifying && !compatibility && c.establishedAuthGUID == guid && validStoreAuthURL(c.establishedAuthEndpoint) {
+		endpoint = c.establishedAuthEndpoint
 	}
 	if compatibility {
 		endpoint = storeLoginURL
 	}
+	usedCompatibility = compatibility
+	finalEndpoint = endpoint
 	for {
+		finalEndpoint = endpoint
+		usedCompatibility = compatibility
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 		if err != nil {
-			return StoreIdentity{}, false, sends, ErrStoreRejected
+			return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, ErrStoreRejected
 		}
 		req.GetBody = nil
 		req.Header = headers.Clone()
 		applyPersonaRouteHeaders(req, c.Persona.Route)
-		applyStoreConfigurator221Headers(req, c.Persona)
+		applyStoreConfiguratorHeaders(req, c.Persona)
 		req.Header.Set("Content-Type", "application/x-apple-plist")
 		if c.SAPSigner == nil && !redirectedToLegacy {
 			req.Header.Set("Accept", "application/x-apple-plist, application/xml, */*")
 		}
 		sends++
-		raw, header, status, err = storeRead(c.http, req)
+		var dialFailed bool
+		raw, header, status, dialFailed, err = storeReadAuth(c.http, req)
 		if status == http.StatusTooManyRequests || header.Get("Retry-After") != "" {
 			trace.record(req.URL.Hostname(), status, storeOriginatingSystem(header), "")
-			return StoreIdentity{}, false, sends, retryError(ErrRateLimited, header)
+			return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, retryError(ErrRateLimited, header)
 		}
 		if err != nil {
 			trace.record(req.URL.Hostname(), status, storeOriginatingSystem(header), "")
-			return StoreIdentity{}, false, sends, err
+			// Only retry when the connection failed before send (dial) and no 2FA code was sent.
+			return StoreIdentity{}, !verifying && dialFailed, sends, usedCompatibility, finalEndpoint, err
 		}
 		doc, ok := plusDocument(raw)
 		failureType, messageKind = storeFailureType(doc["failureType"]), storeMessageKind(doc)
 		c.captureStoreCookies(req.URL, header)
-		application := header.Get("Apple-Originating-System") != "" || ok
 		if (status == 301 || status == 302 || status == 307 || status == 308) && header.Get("Location") != "" {
 			next, err := req.URL.Parse(header.Get("Location"))
 			redirectHost := ""
@@ -745,7 +802,7 @@ func (c *StoreClient) authenticateOnceMode(ctx context.Context, guid string, bod
 			trace.record(req.URL.Hostname(), status, storeOriginatingSystem(header), redirectHost)
 			if err != nil || !validStoreAuthURL(next.String()) || redirects >= 4 {
 				stage = "auth_redirect"
-				return StoreIdentity{}, false, sends, ErrStoreRejected
+				return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, ErrStoreRejected
 			}
 			fromNativeFast := strings.EqualFold(req.URL.Hostname(), "auth.itunes.apple.com") &&
 				strings.HasPrefix(req.URL.Path, "/auth/v1/native")
@@ -758,35 +815,35 @@ func (c *StoreClient) authenticateOnceMode(ctx context.Context, guid string, bod
 					if freshErr != nil || !applyStoreAnisetteHeaders(updated, fresh) {
 						stage = "auth_redirect_anisette"
 						if ctxErr := ctx.Err(); ctxErr != nil {
-							return StoreIdentity{}, false, sends, ctxErr
+							return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, ctxErr
 						}
-						return StoreIdentity{}, false, sends, ErrUpstreamService
+						return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, ErrUpstreamService
 					}
 					headers = updated
 				}
 			}
 			if fromNativeFast && toLegacyBuy {
 				redirectedToLegacy = true
-				if c.SAPSigner != nil {
-					if c.sapBag == nil || c.sapBagGUID != guid {
-						bag, bagErr := loadStoreSAPBagWithPersona(ctx, c.http, guid, c.captureStoreCookies, c.Persona)
-						if bagErr != nil {
-							stage = "auth_redirect_bag"
-							return StoreIdentity{}, false, sends, bagErr
-						}
-						c.sapBag, c.sapBagGUID = &bag, guid
+			}
+			if ((fromNativeFast && toLegacyBuy) || crossHostRedirect) && c.SAPSigner != nil {
+				if c.sapBag == nil || c.sapBagGUID != guid {
+					bag, bagErr := loadStoreSAPBagWithPersona(ctx, c.http, guid, c.captureStoreCookies, c.Persona)
+					if bagErr != nil {
+						stage = "auth_redirect_bag"
+						return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, bagErr
 					}
-					signature, signErr := c.SAPSigner(ctx, guid, *c.sapBag, body)
-					if signErr != nil || !validStoreSAPSignature(signature) {
-						stage = "auth_redirect_sap"
-						if ctxErr := ctx.Err(); ctxErr != nil {
-							return StoreIdentity{}, false, sends, ctxErr
-						}
-						return StoreIdentity{}, false, sends, ErrUpstreamService
-					}
-					headers = headers.Clone()
-					headers.Set("X-Apple-ActionSignature", signature)
+					c.sapBag, c.sapBagGUID = &bag, guid
 				}
+				signature, signErr := c.signStoreSAP(ctx, guid, *c.sapBag, body)
+				if signErr != nil || !validStoreSAPSignature(signature) {
+					stage = "auth_redirect_sap"
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, ctxErr
+					}
+					return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, ErrUpstreamService
+				}
+				headers = headers.Clone()
+				headers.Set("X-Apple-ActionSignature", signature)
 			}
 			endpoint = next.String()
 			c.lastAuthHost = strings.ToLower(next.Hostname())
@@ -795,26 +852,77 @@ func (c *StoreClient) authenticateOnceMode(ctx context.Context, guid string, bod
 			clear(raw)
 			continue
 		}
+		isCompatEndpoint := strings.EqualFold(req.URL.Hostname(), "auth.itunes.apple.com") &&
+			(req.URL.Path == "/auth/v1/native/fast" || req.URL.Path == "/auth/v1/native/fast/")
+		// Only recover from an edge-level empty HTTP 204 during first-stage password auth.
+		// Never replay a 6-digit 2FA verification code (verifying == true) across endpoints.
+		if !verifying && !compatibility && !compatFallbackUsed && !isCompatEndpoint &&
+			status == http.StatusNoContent && len(raw) == 0 && storeOriginatingSystem(header) == "" {
+			trace.record(req.URL.Hostname(), status, "", "auth.itunes.apple.com")
+			if c.AnisetteHeaders != nil {
+				fresh, freshErr := c.AnisetteHeaders(ctx)
+				updated := headers.Clone()
+				if freshErr != nil || !applyStoreAnisetteHeaders(updated, fresh) {
+					stage = "auth_compat_anisette"
+					status = 0
+					header = nil
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, ctxErr
+					}
+					return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, ErrUpstreamService
+				}
+				headers = updated
+			}
+			if c.SAPSigner != nil {
+				if c.sapBag == nil || c.sapBagGUID != guid {
+					bag, bagErr := loadStoreSAPBagWithPersona(ctx, c.http, guid, c.captureStoreCookies, c.Persona)
+					if bagErr != nil {
+						stage = "auth_compat_bag"
+						status = 0
+						header = nil
+						return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, bagErr
+					}
+					c.sapBag, c.sapBagGUID = &bag, guid
+				}
+				signature, signErr := c.signStoreSAP(ctx, guid, *c.sapBag, body)
+				if signErr != nil || !validStoreSAPSignature(signature) {
+					stage = "auth_compat_sap"
+					status = 0
+					header = nil
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, ctxErr
+					}
+					return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, ErrUpstreamService
+				}
+				headers = headers.Clone()
+				headers.Set("X-Apple-ActionSignature", signature)
+			}
+			compatFallbackUsed = true
+			compatibility = true
+			usedCompatibility = true
+			redirectedToLegacy = false
+			endpoint = storeLoginURL
+			c.lastAuthHost = "auth.itunes.apple.com"
+			clear(raw)
+			continue
+		}
 		trace.record(req.URL.Hostname(), status, storeOriginatingSystem(header), "")
 		if status != http.StatusOK {
-			retry := isStoreTransientReply(status, application)
-			if len(bytes.TrimSpace(raw)) == 0 || isStoreWAFOrHTMLResponse(status, header, raw) {
-				retry = false
-			}
-			return StoreIdentity{}, retry, sends, ErrStoreRejected
+			// Once the server replied with any HTTP status, do not blindly replay credentials or 2FA codes.
+			return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, ErrStoreRejected
 		}
 		if !ok {
-			return StoreIdentity{}, false, sends, ErrStoreRejected
+			return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, ErrStoreRejected
 		}
 		if err := storeAuthStatus(doc, verifying); err != nil {
-			return StoreIdentity{}, false, sends, err
+			return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, err
 		}
 		front := header.Get("X-Set-Apple-Store-Front")
 		pod := header.Get("Pod")
 		dsid, token := numericDSID(doc["dsPersonId"]), plusText(doc["passwordToken"])
 		if dsid == "" || token == "" || len(token) > 8192 || strings.ContainsAny(token, "\r\n") ||
 			!storeFrontPattern.MatchString(front) || !validStorePod(pod) {
-			return StoreIdentity{}, false, sends, ErrStoreRejected
+			return StoreIdentity{}, false, sends, usedCompatibility, finalEndpoint, ErrStoreRejected
 		}
 		c.lastAuthHost = strings.ToLower(req.URL.Hostname())
 		persona := c.Persona
@@ -825,7 +933,7 @@ func (c *StoreClient) authenticateOnceMode(ctx context.Context, guid string, bod
 			GUID:    guid, StoreFront: front, Pod: pod, Currency: storeFrontCurrency(front),
 			Secrets:        domain.AppleStoreSecrets{DSID: dsid, PasswordToken: token, Cookies: slices.Clone(c.cookies)},
 			FrameworkState: &fwState,
-		}, false, sends, nil
+		}, false, sends, usedCompatibility, finalEndpoint, nil
 	}
 }
 
@@ -846,17 +954,5 @@ func (c *StoreClient) captureStoreCookies(origin *url.URL, header http.Header) {
 			c.cookies = append(c.cookies, cookie)
 		}
 		c.http.Jar.SetCookies(origin, []*http.Cookie{{Name: cookie.Name, Value: cookie.Value, Domain: cookie.Domain, Path: cookie.Path, Secure: true, Expires: cookie.Expires}})
-	}
-}
-
-func isStoreTransientReply(status int, applicationReply bool) bool {
-	if applicationReply {
-		return false
-	}
-	switch status {
-	case 204, 301, 302, 404, 500, 502, 503, 504:
-		return true
-	default:
-		return false
 	}
 }

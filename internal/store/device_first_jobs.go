@@ -8,6 +8,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -35,10 +36,6 @@ func scanAccountJob(row deviceFirstScanner) (AccountJob, error) {
 	j.LockUntil, j.NextRunAt, j.CreatedAt, j.UpdatedAt = deviceFirstNullTime(lock), deviceFirstTime(next), deviceFirstTime(created), deviceFirstTime(updated)
 	j.LockedBy, j.LockedUntil = j.LockOwner, j.LockUntil
 	return j, err
-}
-
-func (s *Store) GetAccountJob(ctx context.Context, id string) (AccountJob, error) {
-	return scanAccountJob(s.queryRowContext(ctx, `SELECT `+accountJobColumns+` FROM account_jobs WHERE id=?`, id))
 }
 
 // Claims update updated_at and handover replaces last_error_code. Keep the
@@ -107,10 +104,62 @@ func (s *Store) ConvergeStoreTransportBackoff(ctx context.Context, lease Account
 
 func (s *Store) accountJobClaimQuery() string {
 	query := `SELECT ` + accountJobColumns + ` FROM account_jobs WHERE account_id=? AND next_run_at<=? AND attempts<max_attempts
-		AND EXISTS (SELECT 1 FROM accounts a WHERE a.id=account_jobs.account_id AND a.enabled=TRUE)
+		AND EXISTS (SELECT 1 FROM accounts a WHERE a.id=account_jobs.account_id AND (a.enabled=TRUE
+		 OR (job_type='aps_heartbeat' AND ` + runtimeAPSAccountSQL + ` AND d.cert_not_after>?))))
 		AND owner_epoch IN (0,?) AND (status='pending' OR (status='running' AND COALESCE(locked_until,0)<=?)) ORDER BY priority DESC,next_run_at,created_at,id LIMIT 1`
 	query += ` FOR UPDATE SKIP LOCKED`
 	return query
+}
+
+// Runtime subscriptions live only until their dispatch loops stop.
+var accountJobSubscribers sync.Map // chan struct{} -> *Store
+
+func (s *Store) SubscribeAccountJobs(wake chan struct{}) func() {
+	accountJobSubscribers.Store(wake, s)
+	return func() { accountJobSubscribers.Delete(wake) }
+}
+
+const runtimeDueJobsSQL = ` FROM account_jobs j JOIN account_runtime_leases l ON l.account_id=j.account_id
+	JOIN accounts a ON a.id=j.account_id
+	WHERE j.account_id=ANY($1::bigint[]) AND j.status IN ('pending','running')
+	AND (j.attempts<j.max_attempts OR j.status='running' OR j.dedupe_key LIKE 'runtime:%' OR j.dedupe_key LIKE 'runtime-restore:%')
+	AND j.owner_epoch IN (0,l.owner_epoch) AND NOT l.draining AND l.closed_ack_at IS NULL AND l.lease_until>$2
+	AND (a.enabled OR (j.job_type='aps_heartbeat' AND ` + runtimeAPSAccountSQL + ` AND d.cert_not_after>$3)))`
+
+func (s *Store) NextAccountJobAt(ctx context.Context, ids []int64) (time.Time, error) {
+	if len(ids) == 0 {
+		return time.Time{}, nil
+	}
+	var next sql.NullInt64
+	now := s.now()
+	err := s.queryRowContext(ctx, `SELECT MIN(CASE WHEN j.status='running' THEN GREATEST(j.next_run_at,j.locked_until) ELSE j.next_run_at END)`+runtimeDueJobsSQL, ids, deviceFirstMillis(now), timestamp(now)).Scan(&next)
+	return deviceFirstNullTime(next), err
+}
+
+// Restrict transactional claims to accounts with runnable work.
+func (s *Store) DueAccountJobIDs(ctx context.Context, ids []int64) ([]int64, error) {
+	now := s.now()
+	rows, err := s.queryContext(ctx, `SELECT DISTINCT j.account_id`+runtimeDueJobsSQL+`
+		AND j.next_run_at<=$2 AND (j.status='pending' OR COALESCE(j.locked_until,0)<=$2)`, ids, deviceFirstMillis(now), timestamp(now))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var due []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		due = append(due, id)
+	}
+	return due, rows.Err()
+}
+
+func (s *Store) HasActiveBatchJobs(ctx context.Context) (bool, error) {
+	var active bool
+	err := s.queryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM batch_jobs WHERE status IN ('queued','running'))`).Scan(&active)
+	return active, err
 }
 
 func (s *Store) EnqueueAccountJob(ctx context.Context, j AccountJob) (AccountJob, error) {
@@ -205,6 +254,15 @@ func (s *Store) EnqueueAccountJob(ctx context.Context, j AccountJob) (AccountJob
 	if err := tx.Commit(); err != nil {
 		return AccountJob{}, err
 	}
+	accountJobSubscribers.Range(func(key, value any) bool {
+		if value == s {
+			select {
+			case key.(chan struct{}) <- struct{}{}:
+			default:
+			}
+		}
+		return true
+	})
 	return j, nil
 }
 
@@ -233,7 +291,7 @@ func (s *Store) ClaimAccountJob(ctx context.Context, lease AccountRuntimeLease, 
 		WHERE account_id=? AND status='running' AND COALESCE(locked_until,0)<=? AND attempts>=max_attempts`, deviceFirstMillis(now), lease.AccountID, deviceFirstMillis(now)); err != nil {
 		return AccountJob{}, err
 	}
-	j, err := scanAccountJob(s.txQueryRowContext(ctx, tx, s.accountJobClaimQuery(), lease.AccountID, deviceFirstMillis(now), lease.OwnerEpoch, deviceFirstMillis(now)))
+	j, err := scanAccountJob(s.txQueryRowContext(ctx, tx, s.accountJobClaimQuery(), lease.AccountID, deviceFirstMillis(now), timestamp(now), lease.OwnerEpoch, deviceFirstMillis(now)))
 	if errors.Is(err, ErrNotFound) {
 		if err := tx.Commit(); err != nil {
 			return AccountJob{}, err
@@ -248,7 +306,10 @@ func (s *Store) ClaimAccountJob(ctx context.Context, lease AccountRuntimeLease, 
 		return AccountJob{}, err
 	}
 	until := now.Add(ttl)
-	if until.After(current.LeaseUntil) {
+	// aps_certificate_rotation needs the full independent claim TTL (e.g. 3m) rather than being
+	// truncated to the 60s account lease; loss of lease still cancels execution via account ctx
+	// and CommitAPSCertificateRotation enforces owner_epoch fencing.
+	if j.JobType != "aps_certificate_rotation" && until.After(current.LeaseUntil) {
 		until = current.LeaseUntil
 	}
 	result, err := s.txExecContext(ctx, tx, `UPDATE account_jobs SET status='running',owner_epoch=?,locked_by=?,locked_until=?,attempts=attempts+1,updated_at=?
@@ -374,42 +435,22 @@ func (s *Store) ClaimAccountJobs(ctx context.Context, ownerID string, limit int,
 	return jobs, nil
 }
 
-func (s *Store) RescheduleAccountJob(ctx context.Context, j AccountJob) error {
-	lease, err := s.GetAccountLease(ctx, j.AccountID)
-	if err != nil {
-		return err
-	}
-	if j.LockOwner == "" {
-		j.LockOwner = j.LockedBy
-	}
-	if lease.OwnerID != j.LockOwner || lease.OwnerEpoch != j.OwnerEpoch {
-		return ErrAccountLeaseLost
-	}
-	if j.Status == "pending" {
-		// Recurring maintenance jobs retain their row across successful runs.
-		return s.rescheduleRecurringAccountJob(ctx, lease, j)
-	}
-	return s.FinishAccountJob(ctx, lease, j, j.Status, j.ResultJSON)
-}
-
 func (s *Store) rescheduleRecurringAccountJob(ctx context.Context, lease AccountRuntimeLease, j AccountJob) error {
 	return s.RescheduleRuntimeJob(ctx, lease, j, j.NextRunAt, j.LastErrorCode, j.LastErrorMessage)
 }
 
+// RuntimeJobNativeRenewalCooldownResult marks a pending native_session_renewal
+// job that was rescheduled into cooldown after an unchanged near-expiry token,
+// preventing concurrent plan re-seeds from advancing it back to immediate run.
+const RuntimeJobNativeRenewalCooldownResult = `{"cooldown":"near_expiry_unchanged"}`
+
 // RescheduleRuntimeJob retains a recurring job and resets its retry budget after success.
 func (s *Store) RescheduleRuntimeJob(ctx context.Context, lease AccountRuntimeLease, j AccountJob, next time.Time, code, message string) error {
-	return s.rescheduleRuntimeJob(ctx, lease, j, next, code, message, "{}", false)
-}
-
-func (s *Store) RescheduleStoreMaintenance(ctx context.Context, lease AccountRuntimeLease, j AccountJob, next time.Time, failure StoreMaintenanceFailure, message string, skipped bool) error {
-	if j.JobType != "commerce_maintenance" || failure.Code == "" {
-		return ErrDeviceFirstInput
+	resultJSON := "{}"
+	if code == "" && j.JobType == "native_session_renewal" && j.ResultJSON == RuntimeJobNativeRenewalCooldownResult {
+		resultJSON = RuntimeJobNativeRenewalCooldownResult
 	}
-	data, err := json.Marshal(failure)
-	if err != nil {
-		return err
-	}
-	return s.rescheduleRuntimeJob(ctx, lease, j, next, failure.Code, message, string(data), skipped)
+	return s.rescheduleRuntimeJob(ctx, lease, j, next, code, message, resultJSON, false)
 }
 
 func (s *Store) rescheduleRuntimeJob(ctx context.Context, lease AccountRuntimeLease, j AccountJob, next time.Time, code, message, resultJSON string, skipped bool) error {

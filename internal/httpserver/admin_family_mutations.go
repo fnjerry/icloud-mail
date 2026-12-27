@@ -146,10 +146,6 @@ func (s *Server) adminAPIJoinFamilyStorage(c *gin.Context) {
 	s.adminFamilyAccountMutation(c, "apple_family_join_storage", s.familyService.JoinSharedStorage)
 }
 
-func (s *Server) adminAPILeaveFamilyStorage(c *gin.Context) {
-	s.adminFamilyAccountMutation(c, "apple_family_leave_storage", s.familyService.LeaveSharedStorage)
-}
-
 func (s *Server) adminAPILeaveFamily(c *gin.Context) {
 	s.adminFamilyAccountMutation(c, "apple_family_leave", s.familyService.LeaveFamily)
 }
@@ -244,6 +240,13 @@ func (s *Server) adminAPIJoinFamilyOrganizer(c *gin.Context) {
 		s.adminFamilyRefreshError(c, applefamily.ErrFamilyTargetInvalid)
 		return
 	}
+	if input.UseSavedCredentials && !s.adminAPIRequireAccountPermission(c, input.OrganizerID, adminPermissionManageAccount) {
+		return
+	}
+	if input.UseSavedCredentials && !input.UseLocalDeviceCode &&
+		!s.adminAPIRequireAccountPermission(c, input.OrganizerID, adminPermissionApproveSignin) {
+		return
+	}
 	ready, _ := s.familyService.LocalDeviceCodeEligible(c.Request.Context(), id)
 	if !s.adminAPIRequireAccountPermission(c, input.OrganizerID, adminPermissionWriteHMEFamily) ||
 		(input.UseLocalDeviceCode || ready) && !s.adminAPIRequireAccountPermission(c, id, adminPermissionApproveSignin) {
@@ -303,6 +306,13 @@ func (s *Server) adminAPIAddFamilyMember(c *gin.Context) {
 		return
 	}
 	if !s.requireEnabledICloudFamilyAccount(c, input.TargetID) {
+		return
+	}
+	if input.UseSavedCredentials && !s.adminAPIRequireAccountPermission(c, input.TargetID, adminPermissionManageAccount) {
+		return
+	}
+	if input.UseSavedCredentials && !input.UseLocalDeviceCode &&
+		!s.adminAPIRequireAccountPermission(c, input.TargetID, adminPermissionApproveSignin) {
 		return
 	}
 	ready, _ := s.familyService.LocalDeviceCodeEligible(c.Request.Context(), input.TargetID)

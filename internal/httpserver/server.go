@@ -30,47 +30,65 @@ import (
 var publicDocsAssets embed.FS
 
 type Server struct {
-	shutdown            chan struct{}
-	shutdownOnce        sync.Once
-	store               *store.Store
-	resourceGovernance  resourceGovernanceStore
-	systemDefaultProxy  systemDefaultProxyStore
-	cipher              *secure.Cipher
-	cfg                 config.Config
-	logger              *slog.Logger
-	applicationLogs     ApplicationLogSource
-	operationalEvents   *events.Bus
-	now                 func() time.Time
-	startedAt           time.Time
-	publicStatusMu      sync.Mutex
-	publicStatusCache   publicServiceStatus
-	publicStatusUntil   time.Time
-	systemMaintenance   systemMaintenanceState
-	challengeCounts     challengeCountCache
-	statusPageHandler   http.Handler
-	sync                func(int64) error
-	selfHealProbe       func(context.Context, int64) error
-	syncProgress        func(int64) (domain.MailboxSyncProgress, bool)
-	mailSyncObserver    MailSyncObserver
-	mailboxWatchHealthy func(int64) bool
-	hmeSync             HMESyncService
-	hmeSyncMu           sync.RWMutex
-	familyService       *applefamily.Service
-	autoCreate          AliasAutoCreationService
-	lockAccount         func(context.Context, int64, func() error) error
-	accountRuntimeEvict func(context.Context, int64) error
-	defaultEgressEvict  func(context.Context)
-	seenNotify          func()
-	ready               func() bool
-	adminSPA            *adminSPA
+	shutdown             chan struct{}
+	shutdownOnce         sync.Once
+	store                *store.Store
+	accountBatchStore    adminAccountBatchStore
+	batchFamilyTarget    any
+	resourceGovernance   resourceGovernanceStore
+	systemDefaultProxy   systemDefaultProxyStore
+	cipher               *secure.Cipher
+	cfg                  config.Config
+	logger               *slog.Logger
+	applicationLogs      ApplicationLogSource
+	operationalEvents    *events.Bus
+	now                  func() time.Time
+	startedAt            time.Time
+	publicStatusMu       sync.Mutex
+	publicStatusCache    publicServiceStatus
+	publicStatusUntil    time.Time
+	systemMaintenance    systemMaintenanceState
+	challengeCounts      challengeCountCache
+	statusPageHandler    http.Handler
+	sync                 func(int64) error
+	manualSync           func(int64) error
+	accountSyncReader    accountSyncReader
+	accountSyncDetail    func(context.Context, int64, *gin.Context) (adminAPIAccountDetailDTO, error)
+	selfHealProbe        func(context.Context, int64) error
+	selfHealProbeAccount func(context.Context, int64, bool) (store.AccountSelfHeal, error)
+	syncProgress         func(int64) (domain.MailboxSyncProgress, bool)
+	mailSyncObserver     MailSyncObserver
+	mailboxWatchHealthy  func(int64) bool
+	hmeSync              HMESyncService
+	hmeSyncMu            sync.RWMutex
+	familyService        *applefamily.Service
+	autoCreate           AliasAutoCreationService
+	lockAccount          func(context.Context, int64, func() error) error
+	accountRuntimeEvict  func(context.Context, int64) error
+	batchEvictSemOnce    sync.Once
+	batchEvictSem        chan struct{}
+	batchEvictQueueMu    sync.Mutex
+	batchEvictQueue      chan batchEvictTask
+	batchEvictWorkers    int
+	defaultEgressEvict   func(context.Context)
+	seenNotify           func()
+	ready                func() bool
+	adminSPA             *adminSPA
 
-	mailSyncWakeMu       sync.Mutex
-	mailSyncWake         map[int64]time.Time
-	credentialRotationMu ctxRWMutex
-	eventPublicationMu   ctxRWMutex
-	eventAuthRevision    uint64 // guarded by eventPublicationMu
-	publicationDrainMu   sync.RWMutex
-	publicationDrains    map[string]int
+	mailSyncWakeMu            sync.Mutex
+	mailSyncWake              map[int64]time.Time
+	credentialRotationMu      ctxRWMutex
+	eventPublicationMu        ctxRWMutex
+	eventAuthRevision         atomic.Uint64
+	publicationDrainMu        sync.RWMutex
+	publicationDrains         map[string]int
+	readCacheInitOnce         sync.Once
+	emlPreviewCache           *emlPreviewCache
+	dashboardSummaryCache     *ttlSingleflightCache[dashboardSummaryCacheKey, dashboardSummaryResponse]
+	accountHealthSummaryCache *ttlSingleflightCache[accountHealthSummaryCacheKey, adminAccountHealthSummary]
+	eventAuthCache            *eventAuthCache
+	pickupGateMu              sync.RWMutex
+	pickupGate                *pickupAdmissionGate
 
 	poolRefreshMu           sync.Mutex
 	poolRefresh             poolRefreshHealth
@@ -99,18 +117,18 @@ type Server struct {
 	credentialExportLimiter     *windowLimiter
 	credentialExportPageLimiter *windowLimiter
 	externalAPILimiter          *windowLimiter
-	publicRates               publicRateLimiter
-	poolClientRateMu          sync.Mutex
-	poolClientRates           map[string]poolClientRateWindow
-	capReconcileWatermarks    sync.Map
-	capReconcileMu            sync.Mutex
-	capReconcileNext          time.Time
-	webhookDispatcher         *webhook.Dispatcher
-	allowInsecureWebhookTest  bool
-	oauthTokenHash            []byte
-	oauthTokenConfigured      bool
-	communityInfo             verifiedCommunityInfo
-	communityOK               atomic.Bool
+	publicRates                 publicRateLimiter
+	poolClientRateMu            sync.Mutex
+	poolClientRates             map[string]poolClientRateWindow
+	capReconcileWatermarks      sync.Map
+	capReconcileMu              sync.Mutex
+	capReconcileNext            time.Time
+	webhookDispatcher           *webhook.Dispatcher
+	allowInsecureWebhookTest    bool
+	oauthTokenHash              []byte
+	oauthTokenConfigured        bool
+	communityInfo               verifiedCommunityInfo
+	communityOK                 atomic.Bool
 }
 
 // SetHMESyncService configures Apple Hide My Email authentication and
@@ -188,23 +206,215 @@ func (s *Server) SetAccountRuntimeEvictor(evictor func(context.Context, int64) e
 	s.accountRuntimeEvict = evictor
 }
 
+const (
+	adminBatchEvictConcurrency = 4
+	adminBatchEvictQueueSize   = 256
+)
+
+var (
+	singleAccountRemoteEvictTimeout = 35 * time.Second
+	batchAccountRemoteEvictTimeout  = 3 * time.Second
+	batchAccountTotalSyncTimeout    = 10 * time.Second
+	batchAccountAsyncEvictTimeout   = 30 * time.Second
+)
+
+func (s *Server) batchEvictSemaphore() chan struct{} {
+	s.batchEvictSemOnce.Do(func() {
+		if s.batchEvictSem == nil {
+			s.batchEvictSem = make(chan struct{}, adminBatchEvictConcurrency)
+		}
+	})
+	return s.batchEvictSem
+}
+
+func (s *Server) enqueueBatchEvictAsync(accountID int64) bool {
+	if s == nil || s.accountRuntimeEvict == nil || s.serverShuttingDown() {
+		return false
+	}
+	sem := s.batchEvictSemaphore()
+	asyncTimeout := batchAccountAsyncEvictTimeout
+	if asyncTimeout <= 0 {
+		asyncTimeout = 10 * time.Second
+	}
+	s.batchEvictQueueMu.Lock()
+	if s.batchEvictQueue == nil {
+		s.batchEvictQueue = make(chan batchEvictTask, adminBatchEvictQueueSize)
+	}
+	queue := s.batchEvictQueue
+	var enqueued bool
+	select {
+	case queue <- batchEvictTask{accountID: accountID, timeout: asyncTimeout}:
+		enqueued = true
+	default:
+		enqueued = false
+	}
+	startWorker := enqueued && s.batchEvictWorkers < cap(sem)
+	if startWorker {
+		s.batchEvictWorkers++
+	}
+	s.batchEvictQueueMu.Unlock()
+
+	if !enqueued {
+		return false
+	}
+	if startWorker {
+		evictFn := s.accountRuntimeEvict
+		logger := s.logger
+		go func() {
+			counted := true
+			defer func() {
+				if counted {
+					s.batchEvictQueueMu.Lock()
+					if s.batchEvictWorkers > 0 {
+						s.batchEvictWorkers--
+					}
+					s.batchEvictQueueMu.Unlock()
+				}
+			}()
+			for {
+				if s.serverShuttingDown() {
+					return
+				}
+				var task batchEvictTask
+				select {
+				case task = <-queue:
+				default:
+					s.batchEvictQueueMu.Lock()
+					select {
+					case task = <-queue:
+						s.batchEvictQueueMu.Unlock()
+					default:
+						if s.batchEvictWorkers > 0 {
+							s.batchEvictWorkers--
+						}
+						counted = false
+						s.batchEvictQueueMu.Unlock()
+						return
+					}
+				}
+				if s.shutdown != nil {
+					select {
+					case sem <- struct{}{}:
+					case <-s.shutdown:
+						return
+					}
+				} else {
+					sem <- struct{}{}
+				}
+				bgCtx, bgCancel := s.batchEvictBackgroundContext(task.timeout)
+				if err := evictFn(bgCtx, task.accountID); err != nil && logger != nil {
+					logger.Warn("批量删号后台补驱逐失败", "account_id", task.accountID, "error", err)
+				}
+				bgCancel()
+				<-sem
+			}
+		}()
+	}
+	return true
+}
+
+type batchEvictTask struct {
+	accountID int64
+	timeout   time.Duration
+}
+
+func (s *Server) serverShuttingDown() bool {
+	if s == nil || s.shutdown == nil {
+		return false
+	}
+	select {
+	case <-s.shutdown:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) batchEvictBackgroundContext(timeout time.Duration) (context.Context, context.CancelFunc) {
+	bgCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	if s == nil || s.shutdown == nil {
+		return bgCtx, cancel
+	}
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-s.shutdown:
+			cancel()
+		case <-done:
+		}
+	}()
+	return bgCtx, func() {
+		cancel()
+		close(done)
+	}
+}
+
 func (s *Server) evictAccountRuntime(ctx context.Context, accountID int64) error {
+	_, err := s.evictAccountRuntimeWithReceivers(ctx, accountID, nil, false)
+	return err
+}
+
+func (s *Server) evictAccountRuntimeWithReceivers(ctx context.Context, accountID int64, receiverIDs []int64, batchMode bool) (bool, error) {
+	return s.evictAccountRuntimeWithReceiversBudget(ctx, accountID, receiverIDs, batchMode, batchAccountRemoteEvictTimeout)
+}
+
+func (s *Server) evictAccountRuntimeWithReceiversBudget(ctx context.Context, accountID int64, receiverIDs []int64, batchMode bool, syncTimeout time.Duration) (bool, error) {
 	if s.mailSyncObserver != nil {
-		s.mailSyncObserver.EvictAccountConnection(accountID)
+		if evictor, ok := any(s.mailSyncObserver).(mailSyncReceiverEvictor); ok {
+			evictor.EvictAccountConnectionWithReceivers(accountID, receiverIDs)
+		} else {
+			s.mailSyncObserver.EvictAccountConnection(accountID)
+		}
 	}
 	if s.accountRuntimeEvict == nil {
-		return nil
+		return false, nil
 	}
-	// 账号已经保存，客户端断开后仍等待设备进程确认停止旧连接。
-	evictCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 35*time.Second)
-	defer cancel()
-	return s.accountRuntimeEvict(evictCtx, accountID)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !batchMode {
+		// 账号已经保存，客户端断开后仍等待设备进程确认停止旧连接。
+		evictCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), singleAccountRemoteEvictTimeout)
+		defer cancel()
+		if err := s.accountRuntimeEvict(evictCtx, accountID); err != nil {
+			return true, err
+		}
+		return false, nil
+	}
+
+	var evictErr error
+	if syncTimeout > 0 {
+		evictCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), syncTimeout)
+		evictErr = s.accountRuntimeEvict(evictCtx, accountID)
+		cancel()
+		if evictErr == nil {
+			return false, nil
+		}
+	}
+
+	if s.serverShuttingDown() {
+		if s.logger != nil {
+			s.logger.Warn("服务停机中，跳过批量删号后台补驱逐", "account_id", accountID, "error", evictErr)
+		}
+		return true, nil
+	}
+
+	if !s.enqueueBatchEvictAsync(accountID) && s.logger != nil {
+		s.logger.Warn("批量删号后台补驱逐队列已满，已跳过异步重试", "account_id", accountID, "error", evictErr)
+	}
+	return true, nil
 }
 
 // SetSeenNotifier wakes the durable IMAP flag worker after a legacy direct
 // link consumes a message. It is optional for embedders without that worker.
 func (s *Server) SetSeenNotifier(notify func()) {
 	s.seenNotify = notify
+}
+
+// SetManualSync installs the interactive single-account sync callback,
+// keeping manual triggers isolated from detached background/batch sync paths.
+func (s *Server) SetManualSync(fn func(int64) error) {
+	s.manualSync = fn
 }
 
 // SetSyncProgressProvider exposes the sync manager's in-memory activity to
@@ -339,16 +549,17 @@ func New(st *store.Store, cipher *secure.Cipher, cfg config.Config, logger *slog
 	eventBus := events.New()
 	st.SetEventBus(eventBus)
 	return &Server{
-		shutdown:                  make(chan struct{}),
-		store:                     st,
-		cipher:                    cipher,
-		cfg:                       cfg,
-		logger:                    logger,
-		operationalEvents:         eventBus,
-		now:                       time.Now,
-		startedAt:                 time.Now(),
-		sync:                      syncFn,
-		adminSPA:                  spa,
+		shutdown:                    make(chan struct{}),
+		batchEvictSem:               make(chan struct{}, adminBatchEvictConcurrency),
+		store:                       st,
+		cipher:                      cipher,
+		cfg:                         cfg,
+		logger:                      logger,
+		operationalEvents:           eventBus,
+		now:                         time.Now,
+		startedAt:                   time.Now(),
+		sync:                        syncFn,
+		adminSPA:                    spa,
 		loginLimiter:                newWindowLimiter(8, 10*time.Minute),
 		loginUserLimiter:            newWindowLimiter(20, 10*time.Minute),
 		loginRequestLimiter:         newWindowLimiter(60, time.Minute),
@@ -356,8 +567,8 @@ func New(st *store.Store, cipher *secure.Cipher, cfg config.Config, logger *slog
 		credentialExportLimiter:     newWindowLimiter(10, 10*time.Minute),
 		credentialExportPageLimiter: newWindowLimiter(300, time.Minute),
 		externalAPILimiter:          newWindowLimiter(300, time.Minute),
-		oauthTokenHash:            oauthTokenHash,
-		oauthTokenConfigured:      oauthTokenConfigured,
+		oauthTokenHash:              oauthTokenHash,
+		oauthTokenConfigured:        oauthTokenConfigured,
 	}, nil
 }
 
@@ -403,9 +614,11 @@ func (s *Server) Router() (*gin.Engine, error) {
 	if err := router.SetTrustedProxies(s.cfg.TrustedProxies); err != nil {
 		return nil, fmt.Errorf("配置受信代理: %w", err)
 	}
+	// Health probes must remain available while the community asset guard is
+	// being repaired; register before the guarded middleware chain.
+	router.GET("/healthz", s.health)
 	router.Use(s.requestContext(), s.securityHeaders(), s.communityMiddleware(), s.recovery(), s.pickupAdmission())
 
-	router.GET("/healthz", s.health)
 	router.GET("/metrics", s.publicRateLimit("metrics"), s.metrics)
 	router.GET("/api/v1/status", s.publicRateLimit("status"), s.publicServiceStatus)
 	for _, path := range []string{"/status", "/status/status.js", "/status/changelog.xml"} {
@@ -444,12 +657,10 @@ func (s *Server) Router() (*gin.Engine, error) {
 	adminAPI := router.Group(s.cfg.AdminPath + "/api/v1")
 	s.registerAdminAPIRoutes(adminAPI)
 	s.registerAdminEvents(adminAPI)
-	s.registerAdminAppPasswordRoutes(adminAPI)
 	if s.cfg.EnableLegacyAdminAPICompat && adminAPI.BasePath() != legacyAdminAPIBasePath {
 		legacyAdminAPI := router.Group(legacyAdminAPIBasePath)
 		s.registerAdminAPIRoutes(legacyAdminAPI)
 		s.registerAdminEvents(legacyAdminAPI)
-		s.registerAdminAppPasswordRoutes(legacyAdminAPI)
 	}
 
 	if s.adminSPA != nil {

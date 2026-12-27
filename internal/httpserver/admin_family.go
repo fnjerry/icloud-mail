@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -33,6 +34,35 @@ func nacMissingGuidanceMessage(nacReason string) string {
 	}
 }
 
+func formatDelegateOriginLabel(origin string) string {
+	host := strings.ToLower(strings.TrimSpace(origin))
+	switch {
+	case host == "":
+		return ""
+	case strings.HasSuffix(host, ".icloud.com.cn") || host == "icloud.com.cn":
+		return host + "（中国大陆/云上贵州）"
+	default:
+		return host + "（外区/全球）"
+	}
+}
+
+func appendAppleDelegateResponseFocus(msg, appleMsg, detail, origin string) string {
+	var parts []string
+	if clean := strings.TrimSpace(appleMsg); clean != "" {
+		parts = append(parts, "原文="+clean)
+	}
+	if label := formatDelegateOriginLabel(origin); label != "" && !strings.Contains(msg, origin) {
+		parts = append(parts, "命中分区="+label)
+	}
+	if cleanDetail := strings.TrimSpace(detail); cleanDetail != "" && appleMsg == "" {
+		parts = append(parts, cleanDetail)
+	}
+	if len(parts) == 0 {
+		return msg
+	}
+	return msg + "｜Apple 响应重点：" + strings.Join(parts, "；")
+}
+
 func nativeDelegateRejectionMessage(err error) (string, gin.H) {
 	code := applenative.DelegateDiagnosticCode(err)
 	msg := "iCloud 原生令牌交换未通过"
@@ -42,12 +72,21 @@ func nativeDelegateRejectionMessage(err error) (string, gin.H) {
 	}
 	msg += "（诊断码：" + code + "）"
 	details["diagnostic_code"] = code
-	if detail := applenative.DelegateDiagnosticDetail(err); detail != "" {
+	detail := applenative.DelegateDiagnosticDetail(err)
+	if detail != "" {
 		details["diagnostic_detail"] = detail
 	}
 	upstreamReason := applenative.DelegateUpstreamReason(err)
 	if upstreamReason != "" {
 		details["upstream_reason"] = upstreamReason
+	}
+	appleMsg := applenative.DelegateUpstreamMessage(err)
+	if appleMsg != "" {
+		details["apple_message"] = appleMsg
+	}
+	attemptedOrigin := applenative.DelegateAttemptedOrigin(err)
+	if attemptedOrigin != "" {
+		details["attempted_origin"] = attemptedOrigin
 	}
 	hasNAC, nacReason, nacSource := applenative.DelegateNACDiagnostics(err)
 	if hasNAC != nil {
@@ -58,6 +97,11 @@ func nativeDelegateRejectionMessage(err error) (string, gin.H) {
 	}
 	if nacSource != "" {
 		details["nac_source"] = nacSource
+	}
+	originLabel := formatDelegateOriginLabel(attemptedOrigin)
+	originHint := ""
+	if originLabel != "" {
+		originHint = "，当前请求命中 " + originLabel
 	}
 	switch {
 	case applenative.IsNACRefreshFailedDelegateError(err):
@@ -83,15 +127,36 @@ func nativeDelegateRejectionMessage(err error) (string, gin.H) {
 			}
 			msg += "，本次已携带 NAC 证明（nac_source=" + source + "），但上游仍拒绝设备身份；请检查所用真机 OABS 硬件导出码的完整性或有效性"
 		}
-	case strings.Contains(code, "ICLOUD_UNSUPPORTED_DEVICE"):
+	case strings.Contains(code, "ICLOUD_UNSUPPORTED_DEVICE") || strings.HasSuffix(code, "_UNSUPPORTED_DEVICE") || upstreamReason == "unsupported_device" || upstreamReason == "device_account_limit":
 		if upstreamReason == "device_account_limit" {
 			msg = "Apple 明确返回 device_account_limit，该设备免费 iCloud 激活配额已满（诊断码：" + code + "）；请使用仍有激活配额的真机设备"
 		} else {
 			msg = "Apple 返回设备不受支持（诊断码：" + code + "），可能与硬件资格、设备激活配额或未提供有效真机 OABS 有关"
 		}
+	case upstreamReason == "account_locked" || strings.HasSuffix(code, "_ACCOUNT_LOCKED") || strings.HasSuffix(code, "_ACCOUNT_DISABLED"):
+		msg = "Apple 提示该账号已被锁定或停用（诊断码：" + code + "）；请先前往 iforgot.apple.com 解锁恢复后再重试"
+	case upstreamReason == "server_blocking_signin":
+		msg = "Apple 服务端暂时拦截了本次登录（诊断码：" + code + "）；通常与当前代理出口 IP 或账号临时风控有关，请更换干净代理节点或稍后重试"
+	case upstreamReason == "terms_required" || strings.Contains(code, "TERMS"):
+		msg = "Apple 仍要求确认最新 iCloud / 媒体服务条款（诊断码：" + code + "）" + originHint + "；系统已自动尝试原生双条款与网页条款同意但未通过，请先在浏览器登录 icloud.com 或 icloud.com.cn 完成条款弹窗确认，再重试原生登录"
+	case upstreamReason == "not_icloud_account" || strings.HasSuffix(code, "_NOT_ICLOUD_ACCOUNT"):
+		msg = "该 Apple ID 尚未激活 iCloud 托管服务（非 iCloud 账号，诊断码：" + code + "）" + originHint + "；仅注册 Apple ID 或从未在苹果真机开启过 iCloud 时 Apple 会拒绝签发原生令牌，请先在真实苹果设备登录激活 iCloud（或为侧车配置带可用激活配额的真机 OABS）后再重试"
+	case upstreamReason == "mail_not_activated":
+		msg = "该账号尚未开通 @icloud.com 主邮箱（诊断码：" + code + "）" + originHint + "；请先完成 iCloud 邮箱首次创建后再重试"
+	case applenative.IsAccountUnactivatedDelegateError(err):
+		msg = "该账号 iCloud 服务尚未激活或初始化未完成（诊断码：" + code + "）" + originHint + "；系统已尝试自动同意条款但 Apple 仍拒绝签发令牌，请确认该账号已在苹果真机激活过 iCloud，并核对国区/外区设置后重试"
+	case applenative.DelegatePartitionMismatchHint(err):
+		msg = "Apple 返回分区不匹配（诊断码：" + code + "）" + originHint + "；请核对账号实际归属地区，在页面显式切换「中国大陆（国区）」或「全球（外区）」后重试"
+	case code == "DELEGATE_MOBILEME_STATUS_1" || code == "DELEGATE_MOBILEME_REFUSED":
+		codeLabel := "诊断码：" + code
+		if code == "DELEGATE_MOBILEME_STATUS_1" {
+			codeLabel = "mobileme status=1，诊断码：" + code
+		}
+		msg = "Apple 拒绝签发 iCloud 业务令牌（" + codeLabel + "）" + originHint + "；系统已尝试自动同意条款，常见原因：① 账号尚未在苹果真机激活过 iCloud（未开通 5G 免费空间，需先真机激活或配置真机 OABS）；② 账号分区选错（国区云上贵州账号需显式选中国大陆，外区账号需选全球）；③ 账号在网页端存在需人工处理的条款或安全提示（可先登录 icloud.com / icloud.com.cn 核查）"
 	case hasNAC != nil && !*hasNAC && applenative.IsOABSConfigNACReason(nacReason):
 		msg += "；" + nacMissingGuidanceMessage(nacReason)
 	}
+	msg = appendAppleDelegateResponseFocus(msg, appleMsg, detail, attemptedOrigin)
 	return msg, details
 }
 
@@ -338,7 +403,8 @@ func nativeAuthErrorDetails(err error) (gin.H, *applenative.GSAAuthError) {
 		ContentType: adminDiagnosticLabel(raw.ContentType, "text/html", "application/json", "text/xml", "application/xml", "application/x-apple-plist"),
 		Summary: adminDiagnosticLabel(raw.Summary, "empty_body", "apple_service_error", "html_challenge_or_access_denied",
 			"continuation_still_required", "terms_required",
-			"plist_status_error", "signin_restricted", "account_locked", "network_error", "http_status_error",
+			"plist_status_error", "invalid_credentials", "risk_blocked", "login_review", "device_attestation_failed",
+			"signin_restricted", "account_locked", "network_error", "http_status_error",
 			"read_error", "response_too_large", "missing_response", "invalid_plist_body", "invalid_json_body",
 			"repair_unauthorized", "repair_http_error", "repair_persisted", "apptoken_empty", "manual_repair_required",
 			"missing_repair_identity", "disallowed_repair_redirect", "marshal_consent_error", "repair_incomplete_after_phone_skip",
@@ -399,6 +465,57 @@ func (s *Server) writeGSAAuthDiagnosticError(c *gin.Context, action string, err 
 		writeAdminAPIErrorDetails(c, http.StatusUnprocessableEntity, "APPLE_ACCOUNT_REPAIR_REQUIRED", appleAccountRepairRequiredMessage, details)
 		return true
 	}
+	if errors.Is(err, applenative.ErrInvalidCredentials) {
+		codeHint := ""
+		if diagnostic != nil && diagnostic.AppleErrorCode != "" {
+			codeHint = diagnostic.AppleErrorCode
+		}
+		var gsaStatus *applenative.GSAStatusError
+		if codeHint == "" && errors.As(err, &gsaStatus) && gsaStatus != nil && gsaStatus.Code != 0 {
+			codeHint = strconv.FormatInt(gsaStatus.Code, 10)
+		}
+		if codeHint != "" {
+			if details == nil {
+				details = gin.H{"apple_error_code": codeHint}
+			} else if _, exists := details["apple_error_code"]; !exists || details["apple_error_code"] == "" {
+				details["apple_error_code"] = codeHint
+			}
+			writeAdminAPIErrorDetails(c, http.StatusUnauthorized, "INVALID_CREDENTIALS",
+				fmt.Sprintf("Apple ID 或密码未通过认证（错误码 %s），请检查账号和密码是否正确后重试", codeHint), details)
+			return true
+		}
+		writeAdminAPIErrorDetails(c, http.StatusUnauthorized, "INVALID_CREDENTIALS",
+			"Apple ID 或密码未通过认证，请检查账号和密码是否正确后重试", details)
+		return true
+	}
+	if errors.Is(err, applenative.ErrRiskBlocked) {
+		codeHint := ""
+		if diagnostic != nil && diagnostic.AppleErrorCode != "" {
+			codeHint = diagnostic.AppleErrorCode
+		}
+		var gsaStatus *applenative.GSAStatusError
+		if codeHint == "" && errors.As(err, &gsaStatus) && gsaStatus != nil && gsaStatus.Code != 0 {
+			codeHint = strconv.FormatInt(gsaStatus.Code, 10)
+		}
+		if codeHint != "" {
+			if details == nil {
+				details = gin.H{"apple_error_code": codeHint}
+			} else if _, exists := details["apple_error_code"]; !exists || details["apple_error_code"] == "" {
+				details["apple_error_code"] = codeHint
+			}
+			writeAdminAPIErrorDetails(c, http.StatusUnprocessableEntity, "APPLE_RISK_BLOCKED",
+				fmt.Sprintf("Apple 触发了该账号或当前出口的风控保护（错误码 %s），请更换干净代理出口或先在 Apple 官方确认账号安全状态后再试", codeHint), details)
+			return true
+		}
+		writeAdminAPIErrorDetails(c, http.StatusUnprocessableEntity, "APPLE_RISK_BLOCKED",
+			"Apple 触发了该账号或当前出口的风控保护，请更换干净代理出口或先在 Apple 官方确认账号安全状态后再试", details)
+		return true
+	}
+	if errors.Is(err, applenative.ErrGSALoginReview) {
+		writeAdminAPIErrorDetails(c, http.StatusUnprocessableEntity, "APPLE_LOGIN_REVIEW_REQUIRED",
+			"该 Apple ID 需要完成 Apple 官方登录安全审核，请先前往 account.apple.com 完成确认后再试", details)
+		return true
+	}
 	if errors.Is(err, applenative.ErrVerificationCode) && details != nil {
 		writeAdminAPIErrorDetails(c, http.StatusUnprocessableEntity, "INVALID_VERIFICATION_CODE",
 			"验证码无效或已过期，请确认后重试", details)
@@ -438,6 +555,7 @@ func (s *Server) writeGSAAuthDiagnosticError(c *gin.Context, action string, err 
 		if message == "" {
 			message = "Apple 原生认证服务暂时不可用，请稍后重试"
 		}
+		var gsaStatus *applenative.GSAStatusError
 		if diagnostic != nil && (diagnostic.HTTPStatus >= 400 && diagnostic.HTTPStatus < 500 || diagnostic.HTTPStatus == http.StatusOK && diagnostic.AppleErrorCode != "") {
 			status, code = http.StatusUnprocessableEntity, "APPLE_NATIVE_UPSTREAM_REJECTED"
 			if diagnostic.HTTPStatus == http.StatusOK && diagnostic.AppleErrorCode != "" {
@@ -450,6 +568,15 @@ func (s *Server) writeGSAAuthDiagnosticError(c *gin.Context, action string, err 
 				message = fmt.Sprintf("Apple 原生协议修复接口拒绝了本次请求（HTTP %d），请检查账号安全状态或代理出口后重试", diagnostic.HTTPStatus)
 			} else {
 				message = fmt.Sprintf("Apple 原生认证接口拒绝了本次请求（HTTP %d），请检查账号安全状态或代理出口后重试", diagnostic.HTTPStatus)
+			}
+		} else if errors.As(err, &gsaStatus) && gsaStatus != nil && gsaStatus.Code != 0 {
+			status, code = http.StatusUnprocessableEntity, "APPLE_NATIVE_UPSTREAM_REJECTED"
+			codeStr := strconv.FormatInt(gsaStatus.Code, 10)
+			message = fmt.Sprintf("Apple 原生接口返回协议状态错误（错误码 %s）", codeStr)
+			if details == nil {
+				details = gin.H{"apple_error_code": codeStr}
+			} else if _, exists := details["apple_error_code"]; !exists || details["apple_error_code"] == "" {
+				details["apple_error_code"] = codeStr
 			}
 		}
 		writeAdminAPIErrorDetails(c, status, code, message, details)
@@ -822,65 +949,139 @@ func (s *Server) adminFamilyRefreshError(c *gin.Context, err error) {
 	s.writeAppleOperationError(c, "apple_family", err)
 }
 
-func classifyAppleAntiBanError(err error) (adminAPIAppleError, bool) {
-	switch {
-	case errors.Is(err, applefamily.ErrAntiBanPanicStop):
-		return adminAPIAppleError{
-			Status:  http.StatusServiceUnavailable,
-			Code:    "ANTIBAN_PANIC_STOP",
-			Message: "防封全局急停已开启，敏感操作已暂停",
-		}, true
-	case errors.Is(err, applefamily.ErrAccountRiskFrozen):
-		return adminAPIAppleError{
-			Status:  http.StatusConflict,
-			Code:    "ACCOUNT_RISK_FROZEN",
-			Message: "该账号因触发风控保护已冻结，请先确认安全后手动解冻",
-		}, true
-	case errors.Is(err, applefamily.ErrFamilyRiskObserveCooldown):
-		return adminAPIAppleError{
-			Status:  http.StatusConflict,
-			Code:    "FAMILY_RISK_OBSERVE_COOLDOWN",
-			Message: "同家庭组近期触发风控，该账号处于安全观察冷却期，请确认风险解除后再操作或手动解除观察期",
-		}, true
-	case errors.Is(err, applefamily.ErrDedicatedProxyRequired):
-		return adminAPIAppleError{
-			Status:  http.StatusConflict,
-			Code:    "DEDICATED_PROXY_REQUIRED",
-			Message: "当前防封策略要求使用独立代理，请先为账号配置专用代理",
-		}, true
-	case errors.Is(err, applefamily.ErrCrossRegionSensitiveBlocked):
-		return adminAPIAppleError{
-			Status:  http.StatusConflict,
-			Code:    "CROSS_REGION_SENSITIVE_BLOCKED",
-			Message: "当前代理出口与账号归属分区不一致，高敏操作已被防封策略拦截",
-		}, true
-	case errors.Is(err, applefamily.ErrDatacenterSensitiveBlocked):
-		return adminAPIAppleError{
-			Status:  http.StatusConflict,
-			Code:    "DATACENTER_SENSITIVE_BLOCKED",
-			Message: "当前代理出口为机房 IP，高敏操作已被防封策略拦截",
-		}, true
-	case errors.Is(err, applefamily.ErrAnisetteReprovisionRateLimited):
-		return adminAPIAppleError{
-			Status:  http.StatusTooManyRequests,
-			Code:    "ANISETTE_REPROVISION_RATE_LIMITED",
-			Message: "该账号 24 小时内设备重建次数已达上限，请稍后再试",
-		}, true
-	case errors.Is(err, applefamily.ErrAPSReconnectBreakerOpen):
-		return adminAPIAppleError{
-			Status:  http.StatusServiceUnavailable,
-			Code:    "APS_RECONNECT_BREAKER_OPEN",
-			Message: "推送通道连续重连失败已触发熔断保护，请稍后重试",
-		}, true
-	case errors.Is(err, applefamily.ErrEgressOpen):
-		return adminAPIAppleError{
-			Status:  http.StatusServiceUnavailable,
-			Code:    "EGRESS_CIRCUIT_OPEN",
-			Message: "当前出口暂缓请求，请稍后重试",
-		}, true
-	default:
-		return adminAPIAppleError{}, false
+func antiBanRetryAfterDuration(err error, now time.Time) time.Duration {
+	if err == nil {
+		return 0
 	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	var maxDelay time.Duration
+	update := func(d time.Duration) {
+		if d > maxDelay {
+			maxDelay = d
+		}
+	}
+	var openErr *applefamily.EgressOpenError
+	if errors.As(err, &openErr) && openErr != nil {
+		if d := openErr.RetryAfterDuration(); d > 0 {
+			update(d)
+		} else if openErr.RetryAfter > 0 {
+			update(openErr.RetryAfter)
+		}
+	}
+	var retryAfterMethod interface{ RetryAfter() time.Duration }
+	if errors.As(err, &retryAfterMethod) && retryAfterMethod != nil {
+		update(retryAfterMethod.RetryAfter())
+	}
+	var retryAfterDurationMethod interface{ RetryAfterDuration() time.Duration }
+	if errors.As(err, &retryAfterDurationMethod) && retryAfterDurationMethod != nil {
+		update(retryAfterDurationMethod.RetryAfterDuration())
+	}
+	var riskResumeAt interface{ AccountRiskResumeAt() time.Time }
+	if errors.As(err, &riskResumeAt) && riskResumeAt != nil {
+		if resumeAt := riskResumeAt.AccountRiskResumeAt(); !resumeAt.IsZero() && resumeAt.After(now) {
+			update(resumeAt.Sub(now))
+		}
+	}
+	if d := retryAfterDuration(err, now); d > 0 {
+		update(d)
+	}
+	return maxDelay
+}
+
+func antiBanRetryAfterSeconds(err error, now time.Time) int64 {
+	return retryAfterSecondsFromDuration(antiBanRetryAfterDuration(err, now))
+}
+
+func formatAntiBanRetryAfterZh(seconds int64) string {
+	if seconds <= 0 {
+		return ""
+	}
+	if seconds < 60 {
+		return fmt.Sprintf("约 %d 秒后自动恢复", seconds)
+	}
+	if seconds < 3600 {
+		minutes := (seconds + 59) / 60
+		return fmt.Sprintf("约 %d 分钟后自动恢复", minutes)
+	}
+	hours := seconds / 3600
+	mins := (seconds%3600 + 59) / 60
+	if mins == 60 {
+		hours++
+		mins = 0
+	}
+	if mins > 0 {
+		return fmt.Sprintf("约 %d 小时 %d 分钟后自动恢复", hours, mins)
+	}
+	return fmt.Sprintf("约 %d 小时后自动恢复", hours)
+}
+
+func egressOpenReasonLabel(reason, scope string) string {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "network":
+		return "代理出口连续网络异常"
+	case "shared_rate_limit":
+		return "共享出口触发 Apple 频率限制"
+	case "risk_cascade":
+		return "共享出口多号触发风控级联"
+	case "rate_limited":
+		return "单号请求频率冷却"
+	case "risk_isolated", "risk_lock_isolated":
+		return "单号风控隔离"
+	case "capacity_exhausted":
+		return "出口并发槽位已满"
+	default:
+		switch strings.ToLower(strings.TrimSpace(scope)) {
+		case "account":
+			return "单号出口保护"
+		case "shared":
+			return "共享代理出口熔断"
+		default:
+			return ""
+		}
+	}
+}
+
+func formatEgressOpenError(openErr *applefamily.EgressOpenError, retrySec int64) (string, gin.H) {
+	if openErr == nil && retrySec <= 0 {
+		return "当前出口暂缓请求，请稍后重试", nil
+	}
+	reasonLabel := ""
+	if openErr != nil {
+		reasonLabel = egressOpenReasonLabel(openErr.Reason, openErr.Scope)
+	}
+	msg := "当前出口暂缓请求"
+	if reasonLabel != "" {
+		msg = "当前出口已暂缓请求（" + reasonLabel + "）"
+	}
+	if retrySec > 0 {
+		msg += "，" + formatAntiBanRetryAfterZh(retrySec)
+	}
+	if openErr != nil {
+		msg += "，可在系统设置 → 防封熔断面板一键解除或切换代理"
+	} else {
+		msg += "，请稍后重试"
+	}
+	details := gin.H{}
+	if openErr != nil {
+		if r := strings.TrimSpace(openErr.Reason); r != "" {
+			details["reason"] = r
+		}
+		if sc := strings.TrimSpace(openErr.Scope); sc != "" {
+			details["scope"] = sc
+		}
+		if openErr.TrippedByRisk {
+			details["tripped_by_risk"] = true
+		}
+	}
+	if retrySec > 0 {
+		details["retry_after_seconds"] = retrySec
+	}
+	if len(details) == 0 {
+		details = nil
+	}
+	return msg, details
 }
 
 func (s *Server) writeAppleAntiBanError(c *gin.Context, scope string, err error) bool {
@@ -888,17 +1089,18 @@ func (s *Server) writeAppleAntiBanError(c *gin.Context, scope string, err error)
 		// 保持 writeAppleOperationError / admin_icloud_mail_setup 的既有 ErrEgressOpen 处理分支不变。
 		return false
 	}
-	apiErr, ok := classifyAppleAntiBanError(err)
+	apiErr, ok := classifyAppleAntiBanErrorAt(err, s.currentTime())
 	if !ok {
 		return false
 	}
-	if apiErr.Status == http.StatusTooManyRequests {
+	retrySec := apiErr.RetryAfterSeconds
+	if retrySec == 0 && apiErr.Status == http.StatusTooManyRequests {
 		s.writeRetryAfterHeader(c, err)
 	}
 	if apiErr.Status == http.StatusServiceUnavailable {
 		s.logAdminUpstreamError(c, scope, apiErr.Status, apiErr.Code, err)
 	}
-	writeAdminAPIError(c, apiErr.Status, apiErr.Code, apiErr.Message)
+	writeMappedAppleError(c, apiErr.Status, apiErr.Code, apiErr.Message, apiErr.Details, retrySec, nil)
 	return true
 }
 
@@ -959,19 +1161,10 @@ func (s *Server) writeAppleOperationError(c *gin.Context, scope string, err erro
 		return
 	case webUp != nil && webUp.StatusCode == http.StatusConflict && webUp.Op == "activate iCloud email":
 		writeAdminAPIError(c, http.StatusConflict, "ICLOUD_MAIL_UNAVAILABLE", "该 @icloud.com 邮箱已被抢注或该账号已绑定主邮箱，请先检查可用性后重试")
-	case errors.Is(err, applefamily.ErrNativeAuthBusy):
-		writeAdminAPIError(c, http.StatusConflict, "NATIVE_AUTH_BUSY", "原生登录正在进行，请稍后再试")
-	case errors.Is(err, applefamily.ErrRuntimeNotOwner), errors.Is(err, applefamily.ErrRuntimeDraining):
-		writeAdminAPIError(c, http.StatusConflict, "APPLE_RUNTIME_NOT_OWNER", "设备连接正在交接，请稍后重试")
-	case errors.Is(err, store.ErrAwaitingHandover):
-		writeAdminAPIError(c, http.StatusConflict, "AWAITING_HANDOVER", "正在等待前一个运行实例完成连接交接")
-	case errors.Is(err, applefamily.ErrAPSCertificateRecoveryRequired):
-		writeAdminAPIError(c, http.StatusConflict, "APPLE_APS_CERT_RECOVERY_REQUIRED", "当前推送证书需要重新签发或导入")
-	case errors.Is(err, applefamily.ErrFamilyOperationBusy):
-		writeAdminAPIError(c, http.StatusConflict, "FAMILY_OPERATION_BUSY", "家庭操作正在进行，请完成后再试")
 	case errors.Is(err, applefamily.ErrEgressOpen):
 		s.logAdminUpstreamError(c, scope, http.StatusServiceUnavailable, "EGRESS_CIRCUIT_OPEN", err)
-		writeAdminAPIError(c, http.StatusServiceUnavailable, "EGRESS_CIRCUIT_OPEN", "当前出口暂缓请求，请稍后重试")
+		apiErr, _ := classifyAppleAntiBanErrorAt(err, s.currentTime())
+		writeMappedAppleError(c, http.StatusServiceUnavailable, "EGRESS_CIRCUIT_OPEN", apiErr.Message, apiErr.Details, apiErr.RetryAfterSeconds, nil)
 	case errors.Is(err, applefamily.ErrAnisetteNotConfigured):
 		s.logAdminUpstreamError(c, scope, http.StatusServiceUnavailable, "ANISETTE_NOT_CONFIGURED", err)
 		msg := "未启用 Apple 原生认证服务（device-sidecar）：请先执行 bash scripts/stage-and-build-sidecar.sh --fetch --build，在 .env 配置 ICLOUD_API_DEVICE_SIDECAR_TOKEN 后使用 docker compose -f compose.yaml -f compose.sidecar.yaml up -d --wait 启动（升级时也需保留 -f compose.sidecar.yaml）；若暂不部署边车，可切换至「高级兼容接入」完成网页登录"
@@ -979,52 +1172,15 @@ func (s *Server) writeAppleOperationError(c *gin.Context, scope string, err erro
 			msg = "该账号历史绑定的远端 Anisette 认证服务已不可用：请重新发起一次 Apple 原生登录以自动迁移至 device-sidecar，或在 .env 中补回对应的 ICLOUD_API_ANISETTE_SERVERS 配置后重试"
 		}
 		writeAdminAPIError(c, http.StatusServiceUnavailable, "ANISETTE_NOT_CONFIGURED", msg)
-	case errors.Is(err, applefamily.ErrSavedPasswordUnavailable):
-		writeAdminAPIError(c, http.StatusConflict, "SAVED_PASSWORD_UNAVAILABLE", "当前主号未保存登录密码，请手动输入一次 Apple ID 密码")
-	case errors.Is(err, applefamily.ErrAuthRequired):
-		writeAdminAPIError(c, http.StatusConflict, "NATIVE_AUTH_REQUIRED", "请先完成 Apple 原生登录")
-	case errors.Is(err, applefamily.ErrAccountUnavailable):
-		writeAdminAPIError(c, http.StatusConflict, "NATIVE_ACCOUNT_UNAVAILABLE", "当前主号不支持此操作")
 	case errors.Is(err, store.ErrNativeAccountChanged):
 		s.logAdminNativeAccountChanged(c, scope)
 		writeAdminAPIError(c, http.StatusConflict, "NATIVE_ACCOUNT_CHANGED", "账号原生连接状态在操作期间发生变更，请刷新后重试")
-	case errors.Is(err, applenative.ErrSignInRestricted):
-		writeAdminAPIError(c, http.StatusUnprocessableEntity, "APPLE_SIGNIN_RESTRICTED", appleSignInRestrictedMessage)
-	case errors.Is(err, applenative.ErrAccountLocked):
-		writeAdminAPIError(c, http.StatusUnprocessableEntity, "APPLE_ACCOUNT_LOCKED", "该 Apple ID 因安全保护已被 Apple 临时锁定，请先前往 iforgot.apple.com 解锁或重设密码并在账号编辑页更新密码后再试")
-	case errors.Is(err, applenative.ErrAccountRepairRequired):
-		writeAdminAPIError(c, http.StatusUnprocessableEntity, "APPLE_ACCOUNT_REPAIR_REQUIRED", appleAccountRepairRequiredMessage)
-	case errors.Is(err, applenative.ErrInvalidCredentials):
-		writeAdminAPIError(c, http.StatusUnauthorized, "INVALID_CREDENTIALS", "Apple ID 密码未通过认证")
-	case errors.Is(err, applenative.ErrNativeSessionExpired):
-		writeAdminAPIError(c, http.StatusUnauthorized, "NATIVE_SESSION_EXPIRED", "Apple 原生会话已失效，请重新登录")
-	case errors.Is(err, applefamily.ErrChallengeExpired):
-		writeAdminAPIError(c, http.StatusGone, "APPLE_CHALLENGE_EXPIRED", "验证会话已过期，请重新发起原生登录")
-	case errors.Is(err, applefamily.ErrInvitationExpired):
-		writeAdminAPIError(c, http.StatusGone, "FAMILY_INVITATION_EXPIRED", "邀请已失效，请重新发起邀请")
-	case errors.Is(err, applefamily.ErrFamilyTargetInvalid):
-		writeAdminAPIError(c, http.StatusBadRequest, "FAMILY_TARGET_INVALID", "请选择有效的家庭成员账号")
-	case errors.Is(err, applenative.ErrFamilyPrecondition):
-		writeAdminAPIError(c, http.StatusConflict, "FAMILY_PRECONDITION_FAILED", "当前家庭角色或成员状态不满足操作条件")
-	case errors.Is(err, applefamily.ErrPhoneSelection):
-		writeAdminAPIError(c, http.StatusConflict, "APPLE_PHONE_SELECTION_REQUIRED", "请先选择有效的受信任手机号")
-	case errors.Is(err, applefamily.ErrVerificationMethod):
-		writeAdminAPIError(c, http.StatusBadRequest, "VALIDATION_FAILED", "请选择可用的验证方式")
-	case errors.Is(err, applenative.ErrVerificationCode):
-		writeAdminAPIError(c, http.StatusUnprocessableEntity, "INVALID_VERIFICATION_CODE", "验证码无效或已过期，请确认后重试")
-	case errors.Is(err, applenative.ErrAnisetteEnvMismatch):
-		s.logAdminUpstreamError(c, scope, http.StatusBadGateway, "ANISETTE_ENV_MISMATCH", err)
-		writeAdminAPIError(c, http.StatusBadGateway, "ANISETTE_ENV_MISMATCH", "Apple 拒绝了当前远端 Anisette v3 服务器的设备初始化请求（错误码 -29003：environment mismatch）。单挂公开 dadoum/anisette-v3-server 无法完成原生登录初始化，请先构建并启用 device-sidecar 虚拟设备边车（bash scripts/stage-and-build-sidecar.sh --fetch --build）")
-	case errors.Is(err, applenative.ErrAnisetteFailed), errors.Is(err, applenative.ErrAnisetteUnprovisioned):
-		s.logAdminUpstreamError(c, scope, http.StatusBadGateway, "ANISETTE_UNAVAILABLE", err)
-		writeAdminAPIError(c, http.StatusBadGateway, "ANISETTE_UNAVAILABLE", "Anisette 服务暂不可用，请稍后重试")
 	case errors.Is(err, applenative.ErrDelegateRejected):
 		s.logAdminUpstreamError(c, scope, http.StatusConflict, "NATIVE_DELEGATE_REJECTED", err)
 		msg, details := nativeDelegateRejectionMessage(err)
 		writeAdminAPIErrorDetails(c, http.StatusConflict, "NATIVE_DELEGATE_REJECTED", msg, details)
-	case errors.Is(err, applenative.ErrAppTokenMissing):
-		s.logAdminUpstreamError(c, scope, http.StatusBadGateway, "APPLE_APP_TOKEN_MISSING", err)
-		writeAdminAPIError(c, http.StatusBadGateway, "APPLE_APP_TOKEN_MISSING", "Apple 未返回所需的原生服务令牌")
+	case s.writeMatchedAppleSentinelError(c, scope, err, appleOperationSentinelRules):
+		return
 	case errors.As(err, &protocol) && protocol != nil && protocol.Code != 0:
 		writeAdminAPIErrorDetails(c, http.StatusUnprocessableEntity, "APPLE_NATIVE_UPSTREAM_REJECTED",
 			"Apple 原生接口返回协议状态错误", gin.H{"apple_error_code": strconv.FormatInt(protocol.Code, 10)})

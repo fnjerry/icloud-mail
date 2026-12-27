@@ -1,4 +1,5 @@
 import { tt } from "../i18n/index.js";
+import { toNonNegInt } from "./coerce.js";
 import {
   CAPABILITY_META,
   capabilityStatusLabel,
@@ -87,15 +88,16 @@ const LOCKED_ERROR_PATTERNS = [
 const GENERIC_LOCKED_RE = /(?:security[\s_-]*lock|account[\s_-]*lock|locked\s+for\s+security|已锁定|安全锁定|被锁定|账号禁用|冻结)/i;
 const GENERIC_2FA_RE = /(?:two[\s_-]*factor|2fa|auth_challenge|verification[\s_-]*code|二次验证|双重认证|验证码|hsa2)/i;
 
-function toNonNegInt(value) {
-  const num = Number(value);
-  return Number.isFinite(num) && num >= 0 ? Math.trunc(num) : 0;
-}
+const FUTURE_CLOCK_SKEW_TOLERANCE_MS = 5_000;
 
 export function formatElapsedDuration(timestampRaw, nowMs = Date.now()) {
   const ts = parseTimestampMs(timestampRaw);
   if (!Number.isFinite(ts)) return "";
-  const diffMs = Math.max(0, nowMs - ts);
+  const rawDiffMs = nowMs - ts;
+  if (rawDiffMs < -FUTURE_CLOCK_SKEW_TOLERANCE_MS) {
+    return tt("未来时间（时钟偏差）", "Future timestamp (clock skew)");
+  }
+  const diffMs = Math.max(0, rawDiffMs);
   const mins = Math.floor(diffMs / 60_000);
   if (mins < 1) return tt("刚刚", "Just now");
   if (mins < 60) return tt(`${mins} 分钟前`, `${mins}m ago`);
@@ -334,7 +336,9 @@ export function classifyCapabilityAccountIssue(
   const lastErrorMessage = String(focus?.lastErrorMessage || "").trim();
   const lastSuccessAt = focus?.lastSuccessAt || null;
   const lastSuccessMs = parseTimestampMs(lastSuccessAt);
-  const hasFreshTimestamp = Number.isFinite(lastSuccessMs) && nowMs - lastSuccessMs <= STANDBY_FRESHNESS_MS;
+  const hasFutureTimestamp = Number.isFinite(lastSuccessMs) && lastSuccessMs > nowMs + FUTURE_CLOCK_SKEW_TOLERANCE_MS;
+  const hasFreshTimestamp =
+    Number.isFinite(lastSuccessMs) && !hasFutureTimestamp && nowMs - lastSuccessMs <= STANDBY_FRESHNESS_MS;
   const isStale72h = Number.isFinite(lastSuccessMs) && nowMs - lastSuccessMs > STANDBY_FRESHNESS_MS;
 
   const attention = attentionById.get(String(account?.id)) || null;

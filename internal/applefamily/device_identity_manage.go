@@ -41,6 +41,7 @@ func (s *Service) replaceDeviceIdentityOnce(ctx context.Context, accountID int64
 	var oldID []byte
 	defer func() { clear(oldID) }()
 	var cleanup *applenative.DeviceSidecarClient
+	var stoppedWorker *apsWorker
 	err := s.withFamilySourceLocks(ctx, accountID, 0, func() error {
 		account, err := s.apsAccount(ctx, accountID)
 		if err != nil {
@@ -66,15 +67,13 @@ func (s *Service) replaceDeviceIdentityOnce(ctx context.Context, accountID int64
 		if err != nil {
 			return err
 		}
-		if old.DeviceCiphertext == "" && aps.AccountID == 0 && !old.HasAPSCredential {
-			identity.ProfileVersion = 2
-		}
+		identity.IdentityVersion = 3
+		identity.ProfileVersion = 3
 		if old.DeviceCiphertext != "" {
 			previous, err := s.cipher.DecryptNativeDevice(accountID, old.DeviceCiphertext, accountAppleLoginID(account))
 			if err != nil {
 				return ErrAuthRequired
 			}
-			identity.ProfileVersion = previous.ProfileVersion
 			oldID, err = base64.StdEncoding.DecodeString(previous.IdentifierB64)
 			if err != nil || len(oldID) != 16 {
 				return ErrAuthRequired
@@ -90,15 +89,17 @@ func (s *Service) replaceDeviceIdentityOnce(ctx context.Context, accountID int64
 				}
 			}
 		}
+		provider := "sidecar_adi"
+		if s.sidecar != nil {
+			identity.AdiPBB64 = ""
+		} else if old.Provider == "remote_v3" && len(s.cfg.AnisetteServers) > 0 {
+			provider = "remote_v3"
+		}
 		ciphertext, err := s.cipher.EncryptNativeDevice(accountID, identity, accountAppleLoginID(account))
 		if err != nil {
 			return err
 		}
 		hash, _ := deviceIdentityHash(identity.IdentifierB64)
-		provider := "remote_v3"
-		if s.sidecar != nil {
-			provider = "sidecar_adi"
-		}
 		repo, ok := s.repo.(uniqueIdentityRepository)
 		if !ok {
 			return ErrAccountUnavailable
@@ -111,16 +112,17 @@ func (s *Service) replaceDeviceIdentityOnce(ctx context.Context, accountID int64
 		}); err != nil {
 			return err
 		}
-		s.stopAPS(accountID, true)
+		stoppedWorker = s.detachAPSWorker(accountID, true)
 		s.removeChallenge(accountID)
 		s.cancelMemberAdds(accountID)
 		s.clearAccountCircles(accountID, "device_rotated")
 		return nil
 	})
+	s.waitAPSWorkerStopped(stoppedWorker)
 	if err != nil {
 		return err
 	}
-	if err := s.EvictRuntimeAccount(ctx, accountID); err != nil {
+	if err := s.evictRuntimeAccountLocked(ctx, accountID); err != nil {
 		return err
 	}
 	if cleanup != nil {

@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"icloud-api/internal/applenative"
@@ -73,69 +74,137 @@ type Repository interface {
 	GetAppleAPSDevice(context.Context, int64) (store.AppleAPSDevice, error)
 	SaveAppleAPSDevice(context.Context, store.AppleAPSDevice, string, int64) error
 	UpdateAppleAPSConnection(context.Context, store.AppleAPSDevice, string, string, int64) error
-	UpdateAppleAPSRegistration(context.Context, int64, string, time.Time, string, int64) error
+	UpdateAppleAPSRegistration(context.Context, int64, string, time.Time, string, bool, string, int64) error
 	DeleteAppleAPSDevice(context.Context, int64) error
 	GetAppleDeviceListSnapshot(context.Context, int64) (domain.AppleDeviceListSnapshot, error)
 	SaveAppleDeviceListSnapshot(context.Context, domain.AppleDeviceListSnapshot, string, int64) error
 }
 
 type Service struct {
-	repo                   Repository
-	cipher                 *secure.Cipher
-	cfg                    config.Config
-	headers                HeadersProvider
-	sidecar                *applenative.DeviceSidecarClient
-	sidecarPool            *applenative.DeviceSidecarPool
-	breaker                *EgressBreaker
-	rotationMu             sync.Mutex
-	rotationCancel         context.CancelFunc
-	rotationDone           chan struct{}
-	now                    func() time.Time
-	lockMu                 sync.Mutex
-	autoLoginNotifier      func(int64)
-	locks                  map[int64]*accountLock
-	lifecycle              lifecycleRWMutex
-	closeMu                closeMutex
-	closed                 bool
-	challengeMu            sync.Mutex
-	challenges             map[int64]*nativeChallenge
-	addChallenges          map[int64]*memberAddChallenge
-	storeChallenges        map[int64]*storeChallenge
-	storeAutoMu            sync.Mutex
-	storeAuto              map[int64]*storeAutoAttempt
-	plusRefresh            plusRefreshGroup
-	familyOperations       familyOperationGroup
-	familyBagCache         *applenative.FamilyBagCache
-	directAddChecks        directAddCheckCache
-	nativeAuthOperations   familyOperationGroup
-	nativeRecoveryMu       sync.Mutex
-	nativeRecovery         map[int64]nativeRecoveryAttempt
-	recoveryMailboxMu      sync.Mutex
-	recoveryMailboxClosed  bool
-	recoveryMailboxTasks   map[int64]*recoveryMailboxTask
-	recoveryMailboxWG      sync.WaitGroup
-	apsMu                  sync.Mutex
-	apsWorkers             map[int64]*apsWorker
-	apsStartSeq            map[int64]uint64
-	apsLifecycleGeneration uint64
-	apsListen              apsListener
-	apsRespondMu           sync.Mutex
-	apsResponding          map[int64]chan struct{}
-	circleMu               sync.Mutex
-	circleRequesters       map[string]*circleRequester
-	circleResponders       map[string]*circleResponder
-	circlePending          int
-	coordinator            *challengeCoordinator
-	runtime                *runtimeState
-	forwarding             ForwardingBackend
-	forwardFlows           map[int64]*forwardingFlow
-	antiBan                antiBanGuardState
-	familyTransportMu      sync.Mutex
-	familyTransports       map[string]*list.Element
-	familyTransportOrder   *list.List
-	familyTransportSet     map[*http.Transport]bool
-	familyAppleRTs         map[*http.Transport]http.RoundTripper
-	familyTransportClosed  bool
+	repo                    Repository
+	cipher                  *secure.Cipher
+	cfg                     config.Config
+	headers                 HeadersProvider
+	sidecar                 *applenative.DeviceSidecarClient
+	sidecarPool             *applenative.DeviceSidecarPool
+	breaker                 *EgressBreaker
+	rotationMu              sync.Mutex
+	rotationCancel          context.CancelFunc
+	rotationDone            chan struct{}
+	now                     func() time.Time
+	lockMu                  sync.Mutex
+	autoLoginNotifier       func(int64)
+	locks                   map[int64]*accountLock
+	lifecycle               lifecycleRWMutex
+	closeMu                 closeMutex
+	closed                  bool
+	challengeMu             sync.Mutex
+	challenges              challengeRegistry[*nativeChallenge]
+	addChallenges           challengeRegistry[*memberAddChallenge]
+	storeChallenges         challengeRegistry[*storeChallenge]
+	storeAutoMu             sync.Mutex
+	storeAuto               map[int64]*storeAutoAttempt
+	plusRefresh             plusRefreshGroup
+	familyOperations        familyOperationGroup
+	familyBagCache          *applenative.FamilyBagCache
+	directAddChecks         directAddCheckCache
+	nativeAuthOperations    familyOperationGroup
+	nativeRecoveryMu        sync.Mutex
+	nativeRecovery          map[int64]nativeRecoveryAttempt
+	recoveryMailboxMu       sync.Mutex
+	recoveryMailboxClosed   bool
+	recoveryMailboxTasks    map[int64]*recoveryMailboxTask
+	recoveryMailboxWG       sync.WaitGroup
+	apsMu                   sync.Mutex
+	apsWorkers              map[int64]*apsWorker
+	apsStartSeq             map[int64]uint64
+	apsLifecycleGeneration  uint64
+	apsListen               apsListener
+	apsRespondMu            sync.Mutex
+	apsResponding           map[int64]chan struct{}
+	circleMu                sync.Mutex
+	circleRequesters        map[string]*circleRequester
+	circleResponders        map[string]*circleResponder
+	circlePending           int
+	coordinator             *challengeCoordinator
+	runtime                 *runtimeState
+	forwarding              ForwardingBackend
+	forwardFlows            map[int64]*forwardingFlow
+	antiBan                 antiBanGuardState
+	familyTransportMu       sync.Mutex
+	familyTransports        map[string]*list.Element
+	familyTransportOrder    *list.List
+	familyTransportSet      map[*http.Transport]bool
+	familyAppleRTs          map[*http.Transport]http.RoundTripper
+	familyTransportH1       map[*http.Transport]func() http.RoundTripper
+	familyTransportClosed   bool
+	deviceCodeMu            sync.Mutex
+	deviceCodeReservations  map[int64]deviceCodeReservation
+	deviceCodeRetryInterval time.Duration
+	deviceCodeWindow        time.Duration
+	deviceOpMu              sync.Mutex
+	deviceOps               map[int64]*codePermit
+}
+
+type deviceOpPermitContextKey struct{}
+type deviceOpPermitContext struct {
+	service   *Service
+	accountID int64
+	active    *atomic.Bool
+}
+
+// withDeviceOpPermit serializes upstream Apple trusted-device registration and
+// unregistration per account so a stale background RegisterDevice cannot race
+// past a foreground RemoveTrustedDevices and re-register an unbound device.
+func (s *Service) withDeviceOpPermit(ctx context.Context, accountID int64, operation func(context.Context) error) error {
+	if held, ok := ctx.Value(deviceOpPermitContextKey{}).(deviceOpPermitContext); ok &&
+		held.service == s && held.accountID == accountID && held.active != nil && held.active.Load() {
+		return operation(ctx)
+	}
+	s.deviceOpMu.Lock()
+	if s.deviceOps == nil {
+		s.deviceOps = make(map[int64]*codePermit)
+	}
+	p := s.deviceOps[accountID]
+	if p == nil {
+		p = &codePermit{token: make(chan struct{}, 1)}
+		s.deviceOps[accountID] = p
+	}
+	p.users++
+	s.deviceOpMu.Unlock()
+	defer func() {
+		s.deviceOpMu.Lock()
+		p.users--
+		if p.users == 0 {
+			delete(s.deviceOps, accountID)
+		}
+		s.deviceOpMu.Unlock()
+	}()
+	select {
+	case p.token <- struct{}{}:
+		defer func() { <-p.token }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	var active atomic.Bool
+	active.Store(true)
+	defer active.Store(false)
+	return operation(context.WithValue(ctx, deviceOpPermitContextKey{}, deviceOpPermitContext{
+		service:   s,
+		accountID: accountID,
+		active:    &active,
+	}))
+}
+
+type deviceCodeReservation struct {
+	code      string
+	expiresAt time.Time
+}
+
+type lifecycleContextKey struct{}
+type lifecyclePermit struct {
+	service *Service
+	active  *atomic.Bool
 }
 
 type accountLock struct {
@@ -325,7 +394,6 @@ func (s *Service) LogoutNative(ctx context.Context, accountID int64) error {
 		s.removeChallenge(accountID)
 		s.cancelMemberAdds(accountID)
 		s.cancelRecoveryMailboxBootstrap(accountID)
-		s.invalidateAnisetteHeadersCacheForAccount(ctx, accountID)
 		return s.repo.DeleteNativeSession(ctx, accountID)
 	})
 }
@@ -371,10 +439,11 @@ func (s *Service) withAccountLock(ctx context.Context, accountID int64, operatio
 }
 
 func (s *Service) withFamilyAccounts(ctx context.Context, first, second int64, operation func() error) error {
-	if err := s.enterLifecycle(ctx); err != nil {
+	ctx, releaseLifecycle, err := s.enterLifecycleContext(ctx)
+	if err != nil {
 		return err
 	}
-	defer s.lifecycle.RUnlock()
+	defer releaseLifecycle()
 	s.challengeMu.Lock()
 	closed := s.closed
 	s.challengeMu.Unlock()
@@ -390,6 +459,28 @@ func (s *Service) withFamilyAccounts(ctx context.Context, first, second int64, o
 	return s.lockFamilyAccount(ctx, first, func() error {
 		return s.lockFamilyAccount(ctx, second, operation)
 	})
+}
+
+func (s *Service) enterLifecycleContext(ctx context.Context) (context.Context, func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if held, ok := ctx.Value(lifecycleContextKey{}).(lifecyclePermit); ok && held.service == s && held.active != nil && held.active.Load() {
+		return ctx, func() {}, nil
+	}
+	if err := s.lifecycle.RLockContext(ctx); err != nil {
+		return ctx, func() {}, err
+	}
+	var active atomic.Bool
+	active.Store(true)
+	nextCtx := context.WithValue(ctx, lifecycleContextKey{}, lifecyclePermit{service: s, active: &active})
+	var once sync.Once
+	return nextCtx, func() {
+		once.Do(func() {
+			active.Store(false)
+			s.lifecycle.RUnlock()
+		})
+	}, nil
 }
 
 func (s *Service) enterLifecycle(ctx context.Context) error {
@@ -480,6 +571,37 @@ func (s *Service) accountProxy(account domain.Account) (netproxy.Config, error) 
 		}
 	}
 	return netproxy.Config{Endpoint: endpoint, Upstream: upstream}, nil
+}
+
+// resolveAccountEgress 解析账号出站代理；当严格独立代理策略生效时，强制要求账号
+// 显式启用非空独立代理，严禁回落全局默认代理或无代理直连。
+func (s *Service) resolveAccountEgress(ctx context.Context, account domain.Account) (netproxy.Config, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	hasDedicated := account.Proxy != nil && account.Proxy.Enabled
+	if s.AntiBanPolicy(ctx).RequireDedicatedProxy {
+		if !hasDedicated {
+			return netproxy.Config{}, true, ErrDedicatedProxyRequired
+		}
+		proxy, err := s.accountProxy(account)
+		if err != nil {
+			return netproxy.Config{}, true, err
+		}
+		if strings.TrimSpace(proxy.Endpoint) == "" {
+			return netproxy.Config{}, true, ErrDedicatedProxyRequired
+		}
+		return proxy, true, nil
+	}
+	proxy, err := s.accountProxy(account)
+	if err != nil {
+		return netproxy.Config{}, hasDedicated, err
+	}
+	requireProxy := hasDedicated || strings.TrimSpace(proxy.Endpoint) != ""
+	if requireProxy && strings.TrimSpace(proxy.Endpoint) == "" {
+		return netproxy.Config{}, true, ErrAccountUnavailable
+	}
+	return proxy, requireProxy, nil
 }
 
 const familyTransportPoolLimit = 256
@@ -583,12 +705,14 @@ func buildFamilyTransport(proxy netproxy.Config, http1Only bool) (*http.Transpor
 			transport.TLSClientConfig.MinVersion = tls.VersionTLS12
 		}
 	}
-	transport.TLSClientConfig.SessionTicketsDisabled = true
-	transport.TLSClientConfig.ClientSessionCache = nil
+	// 按账号独占的 Transport 启用独立 TLS 会话缓存（严禁跨账号共享，零指纹关联）。
+	transport.TLSClientConfig.SessionTicketsDisabled = false
+	transport.TLSClientConfig.ClientSessionCache = tls.NewLRUClientSessionCache(16)
 	if transport.TLSClientConfig.RootCAs == nil {
 		transport.TLSClientConfig.RootCAs = applenative.AppleRootCertPool()
 	}
 	if http1Only {
+		transport.DisableCompression = true
 		transport.ForceAttemptHTTP2 = false
 		transport.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
 		transport.Protocols = new(http.Protocols)
@@ -604,12 +728,9 @@ func buildFamilyTransport(proxy netproxy.Config, http1Only bool) (*http.Transpor
 }
 
 func (s *Service) familyTransportForMode(account domain.Account, http1Only bool) (*http.Transport, error) {
-	proxy, err := s.accountProxy(account)
+	proxy, _, err := s.resolveAccountEgress(context.Background(), account)
 	if err != nil {
 		return nil, err
-	}
-	if proxy.Endpoint == "" && s.AntiBanPolicy(context.Background()).RequireDedicatedProxy {
-		return nil, ErrDedicatedProxyRequired
 	}
 	if account.ID < 1 {
 		return buildFamilyTransport(proxy, http1Only)
@@ -628,6 +749,7 @@ func (s *Service) familyTransportForMode(account domain.Account, http1Only bool)
 		s.familyTransportOrder = list.New()
 		s.familyTransportSet = make(map[*http.Transport]bool)
 		s.familyAppleRTs = make(map[*http.Transport]http.RoundTripper)
+		s.familyTransportH1 = make(map[*http.Transport]func() http.RoundTripper)
 	}
 	if elem := s.familyTransports[cacheKey]; elem != nil {
 		s.familyTransportOrder.MoveToFront(elem)
@@ -680,6 +802,19 @@ func (s *Service) familyTransportForMode(account domain.Account, http1Only bool)
 		}
 		s.familyAppleRTs[transport] = appleRT
 	}
+	if !http1Only {
+		if s.familyTransportH1 == nil {
+			s.familyTransportH1 = make(map[*http.Transport]func() http.RoundTripper)
+		}
+		acctCopy := account
+		s.familyTransportH1[transport] = func() http.RoundTripper {
+			h1, hErr := s.familyTransportHTTP1(acctCopy)
+			if hErr != nil {
+				return nil
+			}
+			return s.familyHTTPTransport(h1)
+		}
+	}
 	if len(s.familyTransports) > familyTransportPoolLimit {
 		retired, retiredAppleRT = s.removeFamilyTransportLocked(s.familyTransportOrder.Back())
 	}
@@ -705,6 +840,7 @@ func (s *Service) removeFamilyTransportLocked(elem *list.Element) (*http.Transpo
 	delete(s.familyTransports, entry.key)
 	delete(s.familyTransportSet, entry.transport)
 	delete(s.familyAppleRTs, entry.transport)
+	delete(s.familyTransportH1, entry.transport)
 	return entry.transport, entry.appleRT
 }
 
@@ -777,9 +913,6 @@ func (s *Service) evictFamilyTransportsForAccount(accountID int64, latest domain
 	for _, tr := range retired {
 		tr.CloseIdleConnections()
 	}
-	if evictAll || len(retired) > 0 {
-		s.invalidateAnisetteHeadersCacheForAccount(context.Background(), accountID)
-	}
 }
 
 func (s *Service) closeFamilyTransports() {
@@ -800,6 +933,7 @@ func (s *Service) closeFamilyTransports() {
 	s.familyTransportOrder = nil
 	s.familyTransportSet = nil
 	s.familyAppleRTs = nil
+	s.familyTransportH1 = nil
 	s.familyTransportMu.Unlock()
 	for _, rt := range retiredAppleRTs {
 		closeIdleRoundTripper(rt)
@@ -891,9 +1025,6 @@ func (s *Service) EvictDefaultEgressTransports(ctx context.Context) {
 		}
 		s.expireWorkerApprovals(worker, "worker_stopped")
 	}
-	for accountID := range noDedicatedProxy {
-		s.invalidateAnisetteHeadersCacheForAccount(evictCtx, accountID)
-	}
 }
 
 func (s *Service) familyTransport(account domain.Account) (*http.Transport, error) {
@@ -911,7 +1042,7 @@ func (s *Service) RefreshFamilyStatus(ctx context.Context, accountID int64) (Fam
 	}
 	err := s.WithNativeSessionRecovery(ctx, accountID, func() error {
 		ctx = withEgressObservation(ctx)
-		finish, err := s.guardAccountEgress(ctx, accountID)
+		ctx, finish, err := s.guardAccountReadOnlyEgress(ctx, accountID)
 		if err != nil {
 			return err
 		}
@@ -982,24 +1113,25 @@ func (s *Service) familyHTTPTransport(transport *http.Transport) http.RoundTripp
 	if http1Only, pooled := s.familyTransportKind(transport); pooled {
 		s.familyTransportMu.Lock()
 		appleRT := s.familyAppleRTs[transport]
+		h1Pool := s.familyTransportH1[transport]
 		s.familyTransportMu.Unlock()
 		if appleRT != nil {
-			return egressObservedTransport{base: appleRT, pooled: true}
+			return egressObservedTransport{base: appleRT, pooled: true, http1Only: http1Only, http1Pool: h1Pool}
 		}
 		if transport != nil && transport.DialTLSContext == nil {
 			if http1Only {
-				return egressObservedTransport{base: netproxy.WrapAppleTransportHTTP1Only(transport, transport.DialContext), pooled: true}
+				return egressObservedTransport{base: netproxy.WrapAppleTransportHTTP1Only(transport, transport.DialContext), pooled: true, http1Only: true}
 			}
-			return egressObservedTransport{base: netproxy.WrapAppleTransport(transport, transport.DialContext), pooled: true}
+			return egressObservedTransport{base: netproxy.WrapAppleTransport(transport, transport.DialContext), pooled: true, http1Pool: h1Pool}
 		}
 		if http1Only {
-			return egressObservedTransport{base: pooledRoundTripper{transport: transport}, pooled: true}
+			return egressObservedTransport{base: pooledRoundTripper{transport: transport}, pooled: true, http1Only: true}
 		}
-		return egressObservedTransport{base: transport, pooled: true}
+		return egressObservedTransport{base: transport, pooled: true, http1Pool: h1Pool}
 	}
 	if transport != nil && transport.DialTLSContext == nil {
 		if isHTTP1OnlyTransport(transport) {
-			return observeEgressTransport(netproxy.WrapAppleTransportHTTP1Only(transport, transport.DialContext))
+			return egressObservedTransport{base: netproxy.WrapAppleTransportHTTP1Only(transport, transport.DialContext), http1Only: true}
 		}
 		return observeEgressTransport(netproxy.WrapAppleTransport(transport, transport.DialContext))
 	}
@@ -1147,25 +1279,7 @@ func (s *Service) familyConnectionError(ctx context.Context, conn *familyConnect
 	// or HME sub-endpoint rejected the request. Root session expiration is only
 	// persisted when GSA root recovery explicitly confirms root credentials are
 	// invalid or require interactive action.
-	if err != nil && conn != nil && isAnisetteInvalidationError(err) {
-		if rawID, decErr := base64.StdEncoding.DecodeString(conn.device.IdentifierB64); decErr == nil && len(rawID) == 16 {
-			invalidateAnisetteHeadersCache(applenative.DeriveDeviceProfileKey(rawID))
-			clear(rawID)
-		}
-		invalidateAnisetteHeadersCacheByAccount(conn.account.ID)
-	}
 	return err
-}
-
-func isAnisetteInvalidationError(err error) bool {
-	if errors.Is(err, applenative.ErrNativeSessionExpired) {
-		return true
-	}
-	var gsaErr *applenative.GSAAuthError
-	if errors.As(err, &gsaErr) && (gsaErr.HTTPStatus == http.StatusUnauthorized || gsaErr.HTTPStatus == http.StatusMisdirectedRequest) {
-		return true
-	}
-	return false
 }
 
 type familySnapshotGenerationRepository interface {
@@ -1208,6 +1322,7 @@ func (s *Service) saveFamilySnapshot(ctx context.Context, account domain.Account
 	if err != nil {
 		return FamilyStatus{}, err
 	}
+	s.notifyRuntimePlanChanged(account.ID)
 	if snapshot.StorageKnown && !snapshot.Organizer {
 		synced := store.FamilyStorageSourcePersonal
 		if snapshot.Member && snapshot.StorageParticipating && snapshot.StorageEnabled {

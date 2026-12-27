@@ -58,7 +58,7 @@ func (p *connectionPool) lease(id int64) (*activeConnection, func(), error) {
 	}
 	return s, sync.OnceFunc(func() {
 		p.mu.Lock()
-		s.pinned--
+		s.pinned.Add(-1)
 		p.mu.Unlock()
 	}), nil
 }
@@ -83,7 +83,7 @@ func (p *connectionPool) acquire(id int64, pin bool) (*activeConnection, error) 
 	var oldestUse time.Time
 	for key, s := range p.sessions {
 		s.mu.Lock()
-		idle := s.pinned == 0 && !s.watching && len(s.slot) == 0
+		idle := s.pinned.Load() == 0 && !s.watching && len(s.slot) == 0
 		lastUsed := s.lastUsed
 		stale := s.closed || idle && now.Sub(lastUsed) >= pooledConnectionTTL
 		s.mu.Unlock()
@@ -96,7 +96,7 @@ func (p *connectionPool) acquire(id int64, pin bool) (*activeConnection, error) 
 	}
 	if s := p.sessions[id]; s != nil {
 		if pin {
-			s.pinned++
+			s.pinned.Add(1)
 		}
 		return s, nil
 	}
@@ -108,9 +108,17 @@ func (p *connectionPool) acquire(id int64, pin bool) (*activeConnection, error) 
 		retired = append(retired, oldest)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &activeConnection{ctx: ctx, cancel: cancel, accountID: id, slot: make(chan struct{}, 1), events: make(chan struct{}, 1), lastUsed: time.Now()}
+	s := &activeConnection{
+		ctx:         ctx,
+		cancel:      cancel,
+		accountID:   id,
+		slot:        make(chan struct{}, 1),
+		preemptIdle: make(chan struct{}, 1),
+		events:      make(chan struct{}, 1),
+		lastUsed:    time.Now(),
+	}
 	if pin {
-		s.pinned++
+		s.pinned.Add(1)
 	}
 	p.sessions[id] = s
 	// No keepalive traffic is generated for unwatched sessions. Expire them
@@ -131,7 +139,7 @@ func (p *connectionPool) acquire(id int64, pin bool) (*activeConnection, error) 
 					return
 				}
 				s.mu.Lock()
-				stale := s.pinned == 0 && !s.watching && len(s.slot) == 0 && time.Since(s.lastUsed) >= pooledConnectionTTL
+				stale := s.pinned.Load() == 0 && !s.watching && len(s.slot) == 0 && time.Since(s.lastUsed) >= pooledConnectionTTL
 				s.mu.Unlock()
 				if stale {
 					delete(p.sessions, id)
@@ -179,6 +187,12 @@ func (f *Fetcher) EvictAllConnections() {
 	for _, s := range sessions {
 		s.close()
 	}
+}
+
+// EvictAllIdleConnections closes and removes all active pooled IMAP sessions
+// (including IDLE watchers) idempotently, e.g. when PanicStop activates.
+func (f *Fetcher) EvictAllIdleConnections() {
+	f.EvictAllConnections()
 }
 
 func (p *connectionPool) close() {
@@ -255,10 +269,22 @@ type archiveConnectionLease struct {
 	release func(bool)
 }
 
+func resolveGuardAccountID(ctx context.Context, accountID int64, settings fetchSettings) int64 {
+	if route, ok := ctx.Value(nativeRouteKey{}).(nativeRoute); ok && settings.nativeAuth != nil &&
+		route.ownerID > 0 && route.ownerID == settings.nativeAuth.AccountID {
+		return route.ownerID
+	}
+	if settings.nativeAuth != nil && settings.nativeAuth.AccountID > 0 {
+		return settings.nativeAuth.AccountID
+	}
+	return accountID
+}
+
 func acquireArchiveLease(ctx context.Context, accountID int64, address, host, username, password string, settings fetchSettings) (*archiveConnectionLease, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	guardAccountID := resolveGuardAccountID(ctx, accountID, settings)
 	if route, ok := ctx.Value(nativeRouteKey{}).(nativeRoute); ok && settings.nativeAuth != nil &&
 		route.ownerID > 0 && route.ownerID == settings.nativeAuth.AccountID {
 		if route.receiverID > 0 && accountID == route.ownerID {
@@ -270,6 +296,11 @@ func acquireArchiveLease(ctx context.Context, accountID int64, address, host, us
 				return nil, err
 			}
 			host, address = selected, net.JoinHostPort(selected, port)
+		}
+	}
+	if settings.egressGuard != nil {
+		if err := settings.egressGuard(ctx, guardAccountID); err != nil {
+			return nil, err
 		}
 	}
 	if ownerID, ok := ctx.Value(activeConnectionKey{}).(int64); settings.activeRecent && ok && ownerID != accountID {
@@ -298,13 +329,38 @@ func acquireArchiveLease(ctx context.Context, accountID int64, address, host, us
 		// Leave room for both TLS attempts and the remaining setup work.
 		setupBudget += settings.timeout + retry
 	}
-	// Bound waiting for a lease, IDLE DONE, TLS and authentication together.
-	timedOut := make(chan struct{})
-	timer := time.AfterFunc(setupBudget, func() { cancel(context.DeadlineExceeded); close(timedOut) })
-	client, reused, release, err := leaseArchiveConnection(leaseCtx, accountID, address, host, username, password, settings)
-	if !timer.Stop() {
-		<-timedOut
+	// Start setupBudget only after session.slot is acquired so queueing behind
+	// an active lease or IDLE preemption never burns the dial/auth budget.
+	var timerMu sync.Mutex
+	var timer *time.Timer
+	var timedOut chan struct{}
+	timerStopped := false
+	startSetupBudget := sync.OnceFunc(func() {
+		timerMu.Lock()
+		defer timerMu.Unlock()
+		if timerStopped || leaseCtx.Err() != nil {
+			return
+		}
+		ch := make(chan struct{})
+		timedOut = ch
+		timer = time.AfterFunc(setupBudget, func() {
+			cancel(context.DeadlineExceeded)
+			close(ch)
+		})
+	})
+	stopSetupBudget := func() {
+		timerMu.Lock()
+		timerStopped = true
+		t := timer
+		ch := timedOut
+		timerMu.Unlock()
+		if t != nil && !t.Stop() {
+			<-ch
+		}
 	}
+	settings.onSlotAcquired = startSetupBudget
+	client, reused, release, err := leaseArchiveConnection(leaseCtx, accountID, address, host, username, password, settings)
+	stopSetupBudget()
 	cleanup := sync.OnceFunc(func() { unpin(); stopOwner(); cancel(context.Canceled) })
 	if cause := context.Cause(leaseCtx); cause != nil {
 		if err == nil {
@@ -380,13 +436,34 @@ func (s *activeConnection) startIdle(client *imapclient.Client, timeout time.Dur
 	idle, err := client.Idle()
 	if !stop() {
 		<-stopped
+		s.mu.Lock()
+		s.listening = false
+		s.mu.Unlock()
 		return ctx.Err()
 	}
 	if err == nil {
 		s.mu.Lock()
+		if s.closed || !s.watching || s.client != client {
+			s.listening = false
+			s.mu.Unlock()
+			closeCtx, closeCancel := context.WithTimeout(s.ctx, timeout)
+			defer closeCancel()
+			closeStopped := make(chan struct{})
+			closeStop := context.AfterFunc(closeCtx, func() { _ = client.Close(); close(closeStopped) })
+			closeErr := idle.Close()
+			waitErr := idle.Wait()
+			if !closeStop() {
+				<-closeStopped
+				return closeCtx.Err()
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+			return waitErr
+		}
 		s.idle = idle
 		s.idleTimeout = timeout
-		s.listening = s.watching && !s.closed
+		s.listening = true
 		if s.conn != nil {
 			_ = s.conn.enableIdle()
 		}

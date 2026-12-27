@@ -14,19 +14,41 @@ import (
 	"icloud-api/internal/apple"
 	"icloud-api/internal/domain"
 	"icloud-api/internal/hmesync"
+	"icloud-api/internal/netproxy"
 	"icloud-api/internal/store"
 )
 
 type aliasCreationJobRuntime struct {
-	mu       sync.Mutex
-	ctx      context.Context
-	cancel   map[int64]context.CancelFunc
-	stopping bool
-	wg       sync.WaitGroup
+	mu               sync.Mutex
+	ctx              context.Context
+	cancel           map[int64]context.CancelFunc
+	pending          map[int64]bool
+	stopRequested    map[int64]bool
+	stoppingAccounts map[int64]bool
+	stopping         bool
+	wg               sync.WaitGroup
 }
 
 const (
 	aliasCreationJobLifetime = 7 * 24 * time.Hour
+)
+
+var (
+	aliasCreationJobEnsureFunc = func(s *Server, ctx context.Context) error {
+		return s.store.EnsureAliasCreationJobs(ctx)
+	}
+	aliasCreationJobInterruptFunc = func(s *Server, ctx context.Context) error {
+		return s.store.InterruptAliasCreationJobs(ctx)
+	}
+	aliasCreationJobGetAccountFunc = func(s *Server, ctx context.Context, id int64) (domain.Account, error) {
+		return s.store.GetAccount(ctx, id)
+	}
+	aliasCreationJobCreateFunc = func(s *Server, ctx context.Context, j store.AliasCreationJob) error {
+		return s.store.CreateAliasCreationJob(ctx, j)
+	}
+	aliasCreationJobSaveFunc = func(s *Server, ctx context.Context, j store.AliasCreationJob) error {
+		return s.store.SaveAliasCreationJob(ctx, j)
+	}
 )
 
 type manualChannelAliasCreator interface {
@@ -40,14 +62,17 @@ func (s *Server) StartAliasCreationJobs(ctx context.Context) error {
 	if r.ctx != nil {
 		return errors.New("alias creation jobs already started")
 	}
-	if err := s.store.EnsureAliasCreationJobs(ctx); err != nil {
+	if err := aliasCreationJobEnsureFunc(s, ctx); err != nil {
 		return err
 	}
-	if err := s.store.InterruptAliasCreationJobs(ctx); err != nil {
+	if err := aliasCreationJobInterruptFunc(s, ctx); err != nil {
 		return err
 	}
-	r.ctx = ctx
+	r.ctx = netproxy.WithoutManualEgress(ctx)
 	r.cancel = make(map[int64]context.CancelFunc)
+	r.pending = make(map[int64]bool)
+	r.stopRequested = make(map[int64]bool)
+	r.stoppingAccounts = make(map[int64]bool)
 	return nil
 }
 
@@ -78,11 +103,14 @@ func (s *Server) adminAPIStartAliasCreationJob(c *gin.Context) {
 	if !decodeAdminAPIJSON(c, &in) {
 		return
 	}
-	if in.Count < 1 || in.Count > 100 || in.Channel != "auto" && in.Channel != "apple_account" && in.Channel != "icloud_web" {
+	if in.Channel == "" {
+		in.Channel = "auto"
+	}
+	if in.Count < 1 || in.Count > 100 || !validAliasCreationChannel(in.Channel) {
 		writeAdminAPIError(c, 400, "VALIDATION_FAILED", "数量应为 1-100，且创建通道有效")
 		return
 	}
-	account, err := s.store.GetAccount(c.Request.Context(), id)
+	account, err := aliasCreationJobGetAccountFunc(s, c.Request.Context(), id)
 	if err != nil {
 		s.writeAdminAPIStoreReadError(c, err)
 		return
@@ -112,16 +140,34 @@ func (s *Server) adminAPIStartAliasCreationJob(c *gin.Context) {
 			}
 		}
 	}
+	var token [16]byte
+	if _, err = rand.Read(token[:]); err != nil {
+		writeAdminAPIError(c, 500, "INTERNAL_ERROR", "创建任务编号失败")
+		return
+	}
+
 	r := &s.aliasCreationJobs
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.ctx == nil || r.ctx.Err() != nil || r.stopping {
+		r.mu.Unlock()
 		writeAdminAPIError(c, 503, "SERVICE_DRAINING", "后台任务服务暂未就绪")
+		return
+	}
+	if r.pending == nil {
+		r.pending = make(map[int64]bool)
+	}
+	if r.stopRequested == nil {
+		r.stopRequested = make(map[int64]bool)
+	}
+	if r.pending[id] || r.cancel[id] != nil || r.stoppingAccounts[id] {
+		r.mu.Unlock()
+		writeAdminAPIError(c, 409, "ALIAS_CREATION_BUSY", "此主号已有创建任务")
 		return
 	}
 	s.manualAliasMu.Lock()
 	if s.manualAliasesRunning[id] {
 		s.manualAliasMu.Unlock()
+		r.mu.Unlock()
 		writeAdminAPIError(c, 409, "ALIAS_CREATION_BUSY", "此主号已有创建任务")
 		return
 	}
@@ -130,22 +176,27 @@ func (s *Server) adminAPIStartAliasCreationJob(c *gin.Context) {
 	}
 	s.manualAliasesRunning[id] = true
 	s.manualAliasMu.Unlock()
+	r.pending[id] = true
+	delete(r.stopRequested, id)
+	baseCtx := r.ctx
+	r.mu.Unlock()
+
 	accepted := false
 	defer func() {
 		if !accepted {
+			r.mu.Lock()
+			delete(r.pending, id)
+			delete(r.stopRequested, id)
+			r.mu.Unlock()
 			s.manualAliasMu.Lock()
 			delete(s.manualAliasesRunning, id)
 			s.manualAliasMu.Unlock()
 		}
 	}()
-	var token [16]byte
-	if _, err = rand.Read(token[:]); err != nil {
-		writeAdminAPIError(c, 500, "INTERNAL_ERROR", "创建任务编号失败")
-		return
-	}
+
 	now := time.Now().UTC()
 	j := store.AliasCreationJob{ID: hex.EncodeToString(token[:]), AccountID: id, Target: in.Count, Channel: in.Channel, Status: "running", Entries: []store.AliasCreationJobEntry{}, CreatedAt: now, UpdatedAt: now}
-	if err = s.store.CreateAliasCreationJob(c.Request.Context(), j); err != nil {
+	if err = aliasCreationJobCreateFunc(s, c.Request.Context(), j); err != nil {
 		if errors.Is(err, store.ErrAliasCreationJobConflict) {
 			writeAdminAPIError(c, 409, "ALIAS_CREATION_BUSY", "此主号已有创建任务")
 		} else {
@@ -153,15 +204,41 @@ func (s *Server) adminAPIStartAliasCreationJob(c *gin.Context) {
 		}
 		return
 	}
-	waitCtx, cancel := context.WithTimeout(r.ctx, aliasCreationJobLifetime)
+
+	jobBaseCtx := netproxy.WithManualEgress(baseCtx)
+	if domain.ScheduledCreationChannel(c.Request.Context()) != "" {
+		jobBaseCtx = netproxy.WithoutManualEgress(baseCtx)
+	}
+	waitCtx, cancel := context.WithTimeout(jobBaseCtx, aliasCreationJobLifetime)
+	r.mu.Lock()
+	delete(r.pending, id)
+	stopEarly := r.stopping || r.ctx == nil || r.ctx.Err() != nil || r.stopRequested[id]
+	delete(r.stopRequested, id)
+	if stopEarly {
+		cancel()
+	}
+	if r.cancel == nil {
+		r.cancel = make(map[int64]context.CancelFunc)
+	}
 	r.cancel[id] = cancel
 	r.wg.Add(1)
 	accepted = true
+	r.mu.Unlock()
+
 	go s.runAliasCreationJob(waitCtx, creator, j)
 	admin := mustSession(c)
 	s.audit(c, &admin.AdminID, admin.Username, "alias_creation_job_start", "account", strconv.FormatInt(id, 10), "success", j.ID)
 	c.Header("Cache-Control", "no-store")
 	writeAdminAPIData(c, http.StatusAccepted, gin.H{"job": j})
+}
+
+func validAliasCreationChannel(channel string) bool {
+	switch channel {
+	case "auto", "apple_native", "apple_account", "icloud_web":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Server) adminAPIGetAliasCreationJob(c *gin.Context) {
@@ -192,23 +269,49 @@ func (s *Server) adminAPIStopAliasCreationJob(c *gin.Context) {
 		return
 	}
 	r := &s.aliasCreationJobs
+	var needStoreStop bool
 	r.mu.Lock()
 	if cancel := r.cancel[id]; cancel != nil {
 		cancel()
-	} else if err := s.store.StopAliasCreationJob(c.Request.Context(), id); err != nil {
-		// A checkpoint failure can leave an active row without a worker. Only
-		// release that row when no in-flight owner exists under this mutex.
-		r.mu.Unlock()
-		writeAdminAPIError(c, 500, "STORE_ERROR", "停止任务记录失败，请稍后重试")
-		return
+	} else if r.pending[id] {
+		if r.stopRequested == nil {
+			r.stopRequested = make(map[int64]bool)
+		}
+		r.stopRequested[id] = true
+	} else if !r.stoppingAccounts[id] {
+		if r.stoppingAccounts == nil {
+			r.stoppingAccounts = make(map[int64]bool)
+		}
+		r.stoppingAccounts[id] = true
+		needStoreStop = true
 	}
 	r.mu.Unlock()
+	if needStoreStop {
+		// A checkpoint failure can leave an active row without a worker. Release
+		// that row outside the global mutex while preventing concurrent starts
+		// for this account via stoppingAccounts.
+		stopErr := func() error {
+			defer func() {
+				r.mu.Lock()
+				delete(r.stoppingAccounts, id)
+				r.mu.Unlock()
+			}()
+			return s.store.StopAliasCreationJob(c.Request.Context(), id)
+		}()
+		if stopErr != nil {
+			writeAdminAPIError(c, 500, "STORE_ERROR", "停止任务记录失败，请稍后重试")
+			return
+		}
+	}
 	admin := mustSession(c)
 	s.audit(c, &admin.AdminID, admin.Username, "alias_creation_job_stop", "account", strconv.FormatInt(id, 10), "success", "")
 	s.adminAPIGetAliasCreationJob(c)
 }
 
 func (s *Server) runAliasCreationJob(waitCtx context.Context, creator manualChannelAliasCreator, j store.AliasCreationJob) {
+	if !netproxy.ManualEgress(waitCtx) || domain.ScheduledCreationChannel(waitCtx) != "" {
+		waitCtx = netproxy.WithoutManualEgress(waitCtx)
+	}
 	r := &s.aliasCreationJobs
 	defer r.wg.Done()
 	defer func() {
@@ -225,7 +328,7 @@ func (s *Server) runAliasCreationJob(waitCtx context.Context, creator manualChan
 	checkpoint := func() bool {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := s.store.SaveAliasCreationJob(ctx, j); err != nil {
+		if err := aliasCreationJobSaveFunc(s, ctx, j); err != nil {
 			s.logger.Error("保存创建任务进度失败，停止后续创建", "job_id", j.ID, "account_id", j.AccountID)
 			return false
 		}

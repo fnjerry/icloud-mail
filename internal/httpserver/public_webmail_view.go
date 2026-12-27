@@ -24,6 +24,14 @@ func (s *Server) publicInboxViewPage(c *gin.Context) {
 
 	lang := resolvePublicPageLocale(c.Request)
 	isEn := lang == "en-US"
+	if _, err := loadVerifiedCommunity(); err != nil {
+		title, desc := "邮件服务暂不可用", "社区完整性校验未通过，请稍后重试。"
+		if isEn {
+			title, desc = "Mail Service Temporarily Unavailable", "Community integrity verification failed. Please try again later."
+		}
+		c.Data(http.StatusServiceUnavailable, "text/html; charset=utf-8", renderPublicInboxErrorHTMLForLang(lang, title, desc, c.Request.URL.RawQuery))
+		return
+	}
 	values, queryErr := url.ParseQuery(c.Request.URL.RawQuery)
 	token, valid := publicInboxCredential(c.Request)
 	if queryErr != nil || !valid {
@@ -132,12 +140,11 @@ const publicBrandIconLinks = `<link rel="icon" href="/favicon.ico" sizes="any">
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">`
 
-func renderPublicInboxErrorHTML(title, description string) []byte {
-	return renderPublicInboxErrorHTMLForLang("zh-CN", title, description, "")
-}
-
 func renderPublicWebmailCommunityBar(lang string) string {
-	info := mustVerifiedCommunity()
+	info, err := loadVerifiedCommunity()
+	if err != nil {
+		return ""
+	}
 	isEn := lang == "en-US"
 	lead := "官方社区 · 获取更新与对接脚本："
 	qqLabel := "QQ 群 " + info.QQNumber + " ↗"
@@ -182,13 +189,9 @@ func renderPublicInboxErrorHTMLForLang(lang, title, description, rawQuery string
 func publicInboxEmailCSP(allowRemoteImages bool) string {
 	imgSrc := "data: cid:"
 	if allowRemoteImages {
-		imgSrc = "https: http: data: cid:"
+		imgSrc = "https: data: cid:"
 	}
 	return "default-src 'none'; img-src " + imgSrc + "; style-src 'self'; media-src 'none'; font-src 'none'; connect-src 'none'; form-action 'none'"
-}
-
-func buildPublicInboxEmailSrcdoc(safeHTML string, allowRemoteImages bool) string {
-	return buildPublicInboxEmailSrcdocForLang(safeHTML, allowRemoteImages, "zh-CN")
 }
 
 func buildPublicInboxEmailSrcdocForLang(safeHTML string, allowRemoteImages bool, lang string) string {
@@ -201,17 +204,6 @@ func buildPublicInboxEmailSrcdocForLang(safeHTML string, allowRemoteImages bool,
 		publicInboxEmailCSP(allowRemoteImages) +
 		`"><link rel="stylesheet" href="/inbox/assets/webmail-mail.css"></head><body>` +
 		cleanedHTML + `</body></html>`
-}
-
-func renderPublicInboxHTML(
-	alias domain.Alias,
-	token, tag string,
-	messages []inboxMessageDTO,
-	totalArchived int,
-	syncWarning string,
-	allowRemoteImages bool,
-) []byte {
-	return renderPublicInboxHTMLForLang(alias, token, tag, messages, totalArchived, syncWarning, allowRemoteImages, "zh-CN", "")
 }
 
 func renderPublicInboxHTMLForLang(

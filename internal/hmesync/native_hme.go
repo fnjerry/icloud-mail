@@ -118,9 +118,47 @@ func (s *Service) legacyHMEReady(ctx context.Context, id int64) bool {
 	return err == nil && managed.Status == StatusAuthenticated
 }
 
+// hasAuthenticatedNativeSession reports whether the account already holds an
+// authenticated native device session. Under Native-First, such accounts do
+// not automatically probe or silently fall back to legacy Web HME channels.
+func (s *Service) hasAuthenticatedNativeSession(ctx context.Context, id int64) bool {
+	if id < 1 || s == nil || s.repo == nil {
+		return false
+	}
+	repo, ok := s.repo.(interface {
+		GetNativeSession(context.Context, int64) (domain.NativeSession, error)
+	})
+	if !ok {
+		return false
+	}
+	sess, err := repo.GetNativeSession(ctx, id)
+	return err == nil && sess.Status == "authenticated"
+}
+
+func (s *Service) allowNativeWebFallback(ctx context.Context, id int64) bool {
+	return !s.hasAuthenticatedNativeSession(ctx, id)
+}
+
+// Forwarding requires premiumMailSettingsURL even with a valid device login.
+// Only a definite capability failure permits switching a native write to Web.
+func (s *Service) forwardingWebFallback(ctx context.Context, id int64, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	if nativeHMECapabilityMissing(err) {
+		s.rememberMissingNativeHME(ctx, id)
+		return true
+	}
+	return s.rememberNativeHMEUnavailable(ctx, id, err)
+}
+
+func nativeHMECapabilityMissing(err error) bool {
+	return (errors.Is(err, apple.ErrHMEUnavailable) || errors.Is(err, ErrHMEUnavailable)) && nativeUnavailableOnly(err)
+}
+
 func (s *Service) nativeHMEForOperation(ctx context.Context, id int64) (bool, error) {
 	ready, err := s.HasNativeHME(ctx, id)
-	if nativeHMEAuthFailure(err) && s.legacyHMERecoverable(ctx, id) {
+	if nativeHMEAuthFailure(err) && s.allowNativeWebFallback(ctx, id) && s.legacyHMERecoverable(ctx, id) {
 		return false, nil
 	}
 	return ready, err
@@ -230,6 +268,9 @@ func (s *Service) coalesceNativeHMEOmittedError(ctx context.Context, id int64, f
 }
 
 func (s *Service) rememberNativeHMEUnavailable(ctx context.Context, id int64, err error) bool {
+	if !s.allowNativeWebFallback(ctx, id) {
+		return false
+	}
 	if nativeHMEAuthFailure(err) && s.legacyHMERecoverable(ctx, id) {
 		version, versionErr := s.nativeHMEVersion(ctx, id)
 		if versionErr == nil {
@@ -237,14 +278,18 @@ func (s *Service) rememberNativeHMEUnavailable(ctx context.Context, id int64, er
 		}
 		return true
 	}
-	if (!errors.Is(err, apple.ErrHMEUnavailable) && !errors.Is(err, applenative.ErrNativeHMEUnavailable)) || !nativeUnavailableOnly(err) {
+	if !nativeHMECapabilityMissing(err) {
 		return false
 	}
+	s.rememberMissingNativeHME(ctx, id)
+	return true
+}
+
+func (s *Service) rememberMissingNativeHME(ctx context.Context, id int64) {
 	version, versionErr := s.nativeHMEVersion(ctx, id)
 	if versionErr == nil {
 		s.cacheNativeHMEUnavailable(id, nativeHMEPause{version: version, until: s.nativeHMECacheNow().Add(5 * time.Minute)})
 	}
-	return true
 }
 
 // Local reads only: directory callers may hold the Apple operation lock.
@@ -316,7 +361,7 @@ func nativeUnavailableOnly(err error) bool {
 	if err == nil {
 		return true
 	}
-	if err == apple.ErrHMEUnavailable || err == applenative.ErrNativeHMEUnavailable {
+	if err == apple.ErrHMEUnavailable || err == ErrHMEUnavailable {
 		return true
 	}
 	if coded, ok := err.(*codedError); ok {
@@ -372,6 +417,9 @@ func (s *Service) reconcileNativeCandidateLegacy(ctx context.Context, id int64, 
 		return domain.Alias{}, true, markPendingConfirmation(err)
 	}
 	err = s.withNativeHMEOperation(ctx, id, func(ctx context.Context, account domain.Account) error {
+		if err := s.checkAntiBanGuard(ctx, account, false); err != nil {
+			return err
+		}
 		if isoErr := s.checkScheduledSelfHealIsolation(ctx, id, probe); isoErr != nil {
 			return isoErr
 		}
@@ -465,15 +513,9 @@ func (s *Service) createNativeAlias(ctx context.Context, id int64, channel strin
 	domain.ReportAliasCreationProgress(ctx, domain.AliasCreationPhasePreparing, autoCreatePreparingPercent, 0)
 	defer func() {
 		resultErr = s.observePacing503(ctx, id, resultErr, probe)
-		if !probe && (errors.Is(resultErr, ErrRateLimited) || apple.IsRateLimited(resultErr)) {
-			if budget, ok := s.repo.(appleCreationBudgetRepository); ok {
-				persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), autoCreatePersistTimeout)
-				err := budget.PauseAppleCreation(persistCtx, id, s.now().Add(max(domain.AppleCreationRateLimitCooldown, apple.RetryDelay(resultErr))))
-				cancel()
-				if err != nil {
-					resultErr = errors.Join(resultErr, wrapPersistenceError(err))
-				}
-			}
+		if !probe {
+			budget, _ := s.repo.(appleCreationBudgetRepository)
+			resultErr = s.pauseCreationOnRateLimit(ctx, budget, id, resultErr)
 		}
 		if resultErr == nil {
 			domain.ReportAliasCreationProgress(ctx, domain.AliasCreationPhaseCompleted, 100, 0)
@@ -484,6 +526,9 @@ func (s *Service) createNativeAlias(ctx context.Context, id int64, channel strin
 		}
 	}()
 	err := s.withNativeHMEOperation(ctx, id, func(ctx context.Context, account domain.Account) error {
+		if err := s.checkAntiBanGuard(ctx, account, true); err != nil {
+			return err
+		}
 		if isoErr := s.checkScheduledSelfHealIsolation(ctx, id, probe); isoErr != nil {
 			return isoErr
 		}
@@ -606,14 +651,8 @@ func (s *Service) createNativeAlias(ctx context.Context, id int64, channel strin
 		nativeBudgetClaimed := false
 		nativeRemoteStarted := false
 		defer func() {
-			if !nativeRemoteStarted && !nativeClaimedAt.IsZero() {
-				if releaser, ok := s.repo.(interface {
-					ReleaseAppleCreationAttempt(context.Context, int64, time.Time) error
-				}); ok {
-					releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), autoCreatePersistTimeout)
-					_ = releaser.ReleaseAppleCreationAttempt(releaseCtx, id, nativeClaimedAt)
-					cancel()
-				}
+			if !nativeRemoteStarted {
+				s.releaseCreationAttemptDetached(ctx, id, nativeClaimedAt)
 			}
 		}()
 		claimNativeBudget := func() error {
@@ -640,28 +679,15 @@ func (s *Service) createNativeAlias(ctx context.Context, id int64, channel strin
 				return err
 			}
 		}
-		label, note, err := newAliasCreationMetadata()
+		preparedIntent, err := s.prepareCreationIntent(ctx, account, domain.ReceiveModeNative, list.Aliases, listedAt)
 		if err != nil {
 			return err
 		}
-		raw, digest, prefix, err := secure.NewAPIKey()
-		if err != nil {
-			return err
-		}
-		key, err := s.encryptHMEIntentAPIKey(account.ID, raw)
-		if err != nil {
-			return wrapCryptoError(err)
-		}
-		recovery, err := s.reconcileCreationIntent(ctx, account, store.HMECreationIntent{
-			AccountID: id, Channel: domain.ReceiveModeNative, Label: label, Note: note,
-			APIKeyHash: digest, APIKeyPrefix: prefix, APIKeyCiphertext: key,
-		}, list.Aliases, listedAt)
-		if err != nil {
-			return err
-		}
+		label, note := preparedIntent.label, preparedIntent.note
+		digest, prefix, key := preparedIntent.apiKeyHash, preparedIntent.apiKeyPrefix, preparedIntent.apiKeyCiphertext
+		recovery := preparedIntent.recovery
 		intent := recovery.intent
 		if intent != nil {
-			label, note, digest, prefix, key = intent.Label, intent.Note, intent.APIKeyHash, intent.APIKeyPrefix, intent.APIKeyCiphertext
 			ctx = creationIntentContext(ctx, intent)
 		}
 		generated := recovery.alias
@@ -905,6 +931,9 @@ func (s *Service) deleteNativeAlias(ctx context.Context, aliasID int64) error {
 		return err
 	}
 	return s.withNativeHMEOperation(ctx, initial.AccountID, func(ctx context.Context, account domain.Account) error {
+		if err := s.checkAntiBanGuard(ctx, account, true); err != nil {
+			return err
+		}
 		alias, err := repo.GetAlias(ctx, aliasID)
 		if err != nil {
 			return err
@@ -917,6 +946,9 @@ func (s *Service) deleteNativeAlias(ctx context.Context, aliasID int64) error {
 		}
 		remote, found, err := s.nativeRemoteAlias(ctx, account, alias.Address)
 		if err != nil {
+			if risk, ok := classifyAutoLoginRiskError(err); ok {
+				s.recordAntiBanRisk(ctx, account, "", risk)
+			}
 			return err
 		}
 		if found && strings.TrimSpace(remote.AnonymousID) == "" {
@@ -924,6 +956,9 @@ func (s *Service) deleteNativeAlias(ctx context.Context, aliasID int64) error {
 		}
 		if found && remote.IsActive {
 			writeErr := s.nativeHME.NativeHMEDeactivate(ctx, account.ID, remote.AnonymousID)
+			if risk, ok := classifyAutoLoginRiskError(writeErr); ok {
+				s.recordAntiBanRisk(ctx, account, "", risk)
+			}
 			readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), autoCreateRecoveryTimeout)
 			remote, found, err = s.nativeRemoteAlias(readCtx, account, alias.Address)
 			cancel()
@@ -933,6 +968,9 @@ func (s *Service) deleteNativeAlias(ctx context.Context, aliasID int64) error {
 		}
 		if found {
 			writeErr := s.nativeHME.NativeHMEDelete(ctx, account.ID, remote.AnonymousID)
+			if risk, ok := classifyAutoLoginRiskError(writeErr); ok {
+				s.recordAntiBanRisk(ctx, account, "", risk)
+			}
 			readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), autoCreateRecoveryTimeout)
 			_, present, readErr := s.nativeRemoteAlias(readCtx, account, alias.Address)
 			cancel()

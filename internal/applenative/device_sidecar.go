@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -21,6 +22,7 @@ var (
 	ErrSidecarFailed           = errors.New("DEVICE_SIDECAR_FAILED")
 	ErrSidecarProxyUnsupported = errors.New("DEVICE_SIDECAR_PROXY_CONTEXT_UNSUPPORTED")
 	ErrSidecarProxyRequired    = errors.New("DEVICE_SIDECAR_PROXY_REQUIRED")
+	ErrSidecarProfileUnchanged = errors.New("sidecar profile unchanged")
 )
 
 const (
@@ -46,6 +48,7 @@ type SidecarDeviceOptions struct {
 	OSVersion        string `json:"os_version,omitempty"`
 	RequireProxy     bool   `json:"require_proxy,omitempty"`
 	IdentityVersion  int    `json:"identity_version,omitempty"`
+	ProfileVersion   int    `json:"-"`
 	MACAddress       []byte `json:"-"`
 }
 
@@ -239,7 +242,7 @@ func (c *DeviceSidecarClient) doJSONLimited(ctx context.Context, method, path st
 			return ErrSidecarFailed
 		}
 		if method == http.MethodPost {
-			merged, mergeErr := c.mergeOptionalSidecarFields(raw)
+			merged, mergeErr := c.mergeOptionalSidecarFields(path, raw)
 			if mergeErr != nil {
 				clear(raw)
 				return ErrSidecarFailed
@@ -298,17 +301,21 @@ func (c *DeviceSidecarClient) doJSONLimited(ctx context.Context, method, path st
 	}
 	if resp.StatusCode/100 != 2 {
 		var failure struct {
-			Error string `json:"error"`
+			Error          string `json:"error"`
+			ProfileMutated *bool  `json:"profile_mutated"`
 		}
+		baseErr := ErrSidecarFailed
 		if json.Unmarshal(data, &failure) == nil {
 			if failure.Error == "native_device_proxy_context_unsupported" {
-				return ErrSidecarProxyUnsupported
+				baseErr = ErrSidecarProxyUnsupported
+			} else if failure.Error == "SIDECAR_PROXY_REQUIRED" {
+				baseErr = ErrSidecarProxyRequired
 			}
-			if failure.Error == "SIDECAR_PROXY_REQUIRED" {
-				return ErrSidecarProxyRequired
+			if failure.ProfileMutated != nil && !*failure.ProfileMutated {
+				return fmt.Errorf("%w: %w", ErrSidecarProfileUnchanged, baseErr)
 			}
 		}
-		return ErrSidecarFailed
+		return baseErr
 	}
 	if out != nil {
 		if err := json.Unmarshal(data, out); err != nil {
@@ -383,6 +390,14 @@ func (c *DeviceSidecarClient) Diagnostics(ctx context.Context) (SidecarDiagnosti
 }
 
 func (c *DeviceSidecarClient) ProvisionAPS(ctx context.Context, identifier []byte, serial string, profiles ...domain.DeviceHardwareProfile) (SidecarProvisionResult, error) {
+	return c.provisionAPS(ctx, identifier, serial, false, profiles...)
+}
+
+func (c *DeviceSidecarClient) ProvisionAPSForceRenew(ctx context.Context, identifier []byte, serial string, profiles ...domain.DeviceHardwareProfile) (SidecarProvisionResult, error) {
+	return c.provisionAPS(ctx, identifier, serial, true, profiles...)
+}
+
+func (c *DeviceSidecarClient) provisionAPS(ctx context.Context, identifier []byte, serial string, forceRenew bool, profiles ...domain.DeviceHardwareProfile) (SidecarProvisionResult, error) {
 	if len(identifier) != 16 || strings.TrimSpace(serial) == "" {
 		return SidecarProvisionResult{}, ErrSidecarFailed
 	}
@@ -391,6 +406,9 @@ func (c *DeviceSidecarClient) ProvisionAPS(ctx context.Context, identifier []byt
 		"identifier_b64":  base64.StdEncoding.EncodeToString(identifier),
 		"serial":          strings.TrimSpace(serial),
 		"mac_address_b64": base64.StdEncoding.EncodeToString(DeriveDeviceMACAddress(identifier)),
+	}
+	if forceRenew {
+		payload["force_renew"] = true
 	}
 	if len(profiles) > 0 {
 		payload["hardware_profile"] = profiles[0]
@@ -464,12 +482,15 @@ func (c *DeviceSidecarClient) GenerateCode(ctx context.Context, identifier []byt
 	return res, nil
 }
 
-func (c *DeviceSidecarClient) mergeOptionalSidecarFields(raw []byte) ([]byte, error) {
+func (c *DeviceSidecarClient) mergeOptionalSidecarFields(path string, raw []byte) ([]byte, error) {
 	if c == nil || c.deviceOptions == nil {
 		return nil, nil
 	}
 	upstream := strings.TrimSpace(c.deviceOptions.UpstreamProxyURL)
-	ua := strings.TrimSpace(c.deviceOptions.UserAgent)
+	ua := ""
+	if path != "/v1/store/sap-sign" {
+		ua = strings.TrimSpace(c.deviceOptions.UserAgent)
+	}
 	osVer := strings.TrimSpace(c.deviceOptions.OSVersion)
 	if upstream == "" && ua == "" && osVer == "" {
 		return nil, nil
@@ -532,8 +553,16 @@ func (c *DeviceSidecarClient) addDeviceOptions(payload map[string]any, identifie
 		payload["identity_version"] = c.deviceOptions.IdentityVersion
 		if len(c.deviceOptions.MACAddress) == 6 {
 			payload["mac_address_b64"] = base64.StdEncoding.EncodeToString(c.deviceOptions.MACAddress)
-		} else if c.deviceOptions.IdentityVersion >= 3 && len(identifier) == 16 {
-			payload["mac_address_b64"] = base64.StdEncoding.EncodeToString(DeriveProfileMAC(identifier, 3))
+		} else if len(identifier) == 16 {
+			// Preserve v1 MAC derivation for legacy IdentityVersion==2 && ProfileVersion<=1
+			// devices unless ProfileVersion>=2 or IdentityVersion>=3 is explicitly set.
+			macVersion := c.deviceOptions.ProfileVersion
+			if c.deviceOptions.IdentityVersion >= 3 && macVersion < 3 {
+				macVersion = 3
+			}
+			if macVersion >= 2 {
+				payload["mac_address_b64"] = base64.StdEncoding.EncodeToString(DeriveProfileMAC(identifier, macVersion))
+			}
 		}
 	}
 	return nil

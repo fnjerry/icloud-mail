@@ -16,12 +16,16 @@ import (
 
 // OTPQueryFilter constrains OTP lookups for per-project and sub-address (+tag)
 // isolation without altering default unfiltered responses.
+// ProjectSenderFilter/ProjectSubjectFilter enforce fixed project-level rules
+// that are intersected (AND) with optional per-request SenderFilter/SubjectFilter.
 type OTPQueryFilter struct {
-	After         *time.Time
-	SenderFilter  string
-	SubjectFilter string
-	Tag           string
-	Limit         int
+	After                *time.Time
+	ProjectSenderFilter  string
+	ProjectSubjectFilter string
+	SenderFilter         string
+	SubjectFilter        string
+	Tag                  string
+	Limit                int
 }
 
 type DashboardAccountStats struct {
@@ -264,20 +268,24 @@ func (s *Store) ListAliasOTPsFiltered(
 
 	key := mailboxCacheKey{
 		kind: mailboxOTPKey, aliasID: aliasID, root: rootAddress, limit: limit,
+		projectSender: filter.ProjectSenderFilter, projectSubject: filter.ProjectSubjectFilter,
 		sender: filter.SenderFilter, subject: filter.SubjectFilter, tag: tag,
 		after: afterTS, hasAfter: hasAfter,
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	cached, epoch := s.cachedMailbox(key)
+	cached, token := s.cachedMailbox(key)
 	if cached != nil {
 		return slices.Clone(cached.([]domain.OTPRecord)), nil
 	}
 
+	projectSenderTokens := splitFilterTokens(filter.ProjectSenderFilter)
+	projectSubjectTokens := splitFilterTokens(filter.ProjectSubjectFilter)
 	senderTokens := splitFilterTokens(filter.SenderFilter)
 	subjectTokens := splitFilterTokens(filter.SubjectFilter)
-	hasMetadataFilter := len(senderTokens) > 0 || len(subjectTokens) > 0 || tag != ""
+	hasMetadataFilter := len(projectSenderTokens) > 0 || len(projectSubjectTokens) > 0 ||
+		len(senderTokens) > 0 || len(subjectTokens) > 0 || tag != ""
 
 	// Keep the partial index predicate and ordering on alias_messages.
 	scanLimit := min(limit+8, maxOTPHistory)
@@ -319,7 +327,11 @@ func (s *Store) ListAliasOTPsFiltered(
 		if !domain.IsSixDigitOTP(otp) {
 			continue
 		}
-		if hasMetadataFilter && !messageMatchesOTPFilter(rootAddress, fromJSON, toJSON, ccJSON, subject, senderTokens, subjectTokens, tag) {
+		if hasMetadataFilter && !messageMatchesOTPFilterGroups(
+			rootAddress, fromJSON, toJSON, ccJSON, subject,
+			projectSenderTokens, projectSubjectTokens,
+			senderTokens, subjectTokens, tag,
+		) {
 			continue
 		}
 		result = append(result, domain.OTPRecord{
@@ -333,7 +345,7 @@ func (s *Store) ListAliasOTPsFiltered(
 		return nil, err
 	}
 	if s.mailboxCache.cacheable(key) {
-		s.mailboxCache.put(key, epoch, slices.Clone(result))
+		s.mailboxCache.put(key, token, slices.Clone(result))
 	}
 	return result, nil
 }
@@ -346,7 +358,9 @@ func (s *Store) GetLatestAliasOTPFiltered(
 	rootAddress string,
 	filter OTPQueryFilter,
 ) (domain.OTPRecord, error) {
-	if filter.SenderFilter == "" && filter.SubjectFilter == "" && strings.TrimSpace(filter.Tag) == "" && filter.After != nil {
+	if filter.ProjectSenderFilter == "" && filter.ProjectSubjectFilter == "" &&
+		filter.SenderFilter == "" && filter.SubjectFilter == "" &&
+		strings.TrimSpace(filter.Tag) == "" && filter.After != nil {
 		return s.GetLatestAliasOTPAfter(ctx, aliasID, *filter.After)
 	}
 	filter.Limit = 1
@@ -365,37 +379,34 @@ func messageMatchesOTPFilter(
 	senderTokens, subjectTokens []string,
 	tag string,
 ) bool {
-	if len(senderTokens) > 0 {
+	return messageMatchesOTPFilterGroups(
+		rootAddress, fromJSON, toJSON, ccJSON, subject,
+		nil, nil, senderTokens, subjectTokens, tag,
+	)
+}
+
+func messageMatchesOTPFilterGroups(
+	rootAddress, fromJSON, toJSON, ccJSON, subject string,
+	projectSenderTokens, projectSubjectTokens []string,
+	senderTokens, subjectTokens []string,
+	tag string,
+) bool {
+	if len(projectSenderTokens) > 0 || len(senderTokens) > 0 {
 		var senders []domain.MailAddress
 		_ = json.Unmarshal([]byte(fromJSON), &senders)
-		matched := false
-		for _, sender := range senders {
-			email := strings.ToLower(strings.TrimSpace(sender.Email))
-			name := strings.ToLower(strings.TrimSpace(sender.Name))
-			for _, token := range senderTokens {
-				if token != "" && (strings.Contains(email, token) || strings.Contains(name, token)) {
-					matched = true
-					break
-				}
-			}
-			if matched {
-				break
-			}
+		if len(projectSenderTokens) > 0 && !sendersMatchTokens(senders, projectSenderTokens) {
+			return false
 		}
-		if !matched {
+		if len(senderTokens) > 0 && !sendersMatchTokens(senders, senderTokens) {
 			return false
 		}
 	}
-	if len(subjectTokens) > 0 {
+	if len(projectSubjectTokens) > 0 || len(subjectTokens) > 0 {
 		lowerSubject := strings.ToLower(subject)
-		matched := false
-		for _, token := range subjectTokens {
-			if token != "" && strings.Contains(lowerSubject, token) {
-				matched = true
-				break
-			}
+		if len(projectSubjectTokens) > 0 && !subjectMatchesTokens(lowerSubject, projectSubjectTokens) {
+			return false
 		}
-		if !matched {
+		if len(subjectTokens) > 0 && !subjectMatchesTokens(lowerSubject, subjectTokens) {
 			return false
 		}
 	}
@@ -408,6 +419,79 @@ func messageMatchesOTPFilter(
 		}
 	}
 	return true
+}
+
+func sendersMatchTokens(senders []domain.MailAddress, tokens []string) bool {
+	for _, sender := range senders {
+		email := strings.ToLower(strings.TrimSpace(sender.Email))
+		name := strings.ToLower(strings.TrimSpace(sender.Name))
+		for _, token := range tokens {
+			if senderMatchesSingleToken(email, name, token) {
+				return true
+			}
+			// HME relay addresses encode the original sender in Email. Only
+			// relay domains are allowed to use DisplayEmail or its encoded form;
+			// the restored address never participates in display-name matching.
+			_, host, hasHost := strings.Cut(email, "@")
+			if hasHost && (host == "icloud.com" || host == "me.com" || host == "icloud.com.cn") {
+				original := domain.NormalizeAppleHMESender(email, sender.DisplayEmail)
+				if senderMatchesSingleToken(original, "", token) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func senderMatchesSingleToken(email, name, rawToken string) bool {
+	token := strings.ToLower(strings.TrimSpace(rawToken))
+	if token == "" {
+		return false
+	}
+	// Domain-style rules ("example.com" or "@example.com") match strictly against
+	// sender.Email host (exact domain or subdomain suffix), never sender.Name.
+	if domainRule, isDomain := parseSenderDomainToken(token); isDomain {
+		at := strings.LastIndexByte(email, '@')
+		if at <= 0 || at >= len(email)-1 {
+			return false
+		}
+		host := strings.TrimSuffix(email[at+1:], ".")
+		return host == domainRule || strings.HasSuffix(host, "."+domainRule)
+	}
+	// Full email address rules ("user@example.com") match sender.Email strictly.
+	if strings.Contains(token, "@") {
+		return email == token
+	}
+	// Plain keyword rules match sender email or display name.
+	return strings.Contains(email, token) || strings.Contains(name, token)
+}
+
+func parseSenderDomainToken(token string) (string, bool) {
+	if strings.ContainsAny(token, " \t\r\n") {
+		return "", false
+	}
+	candidate := strings.TrimPrefix(token, "@")
+	if strings.Contains(candidate, "@") {
+		return "", false
+	}
+	candidate = strings.TrimSuffix(candidate, ".")
+	if candidate == "" || !strings.Contains(candidate, ".") {
+		return "", false
+	}
+	if strings.HasPrefix(candidate, ".") || strings.Contains(candidate, "..") {
+		return "", false
+	}
+	return candidate, true
+}
+
+func subjectMatchesTokens(lowerSubject string, tokens []string) bool {
+	for _, token := range tokens {
+		if token != "" && strings.Contains(lowerSubject, token) {
+			return true
+		}
+	}
+	return false
 }
 
 func recipientMatchesPlusTag(rootAddress, wantTag string, groups ...[]domain.MailAddress) bool {
@@ -447,7 +531,7 @@ func (s *Store) ListRecentArchivedMailboxMessages(
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
 	}
-	cached, epoch := s.cachedMailbox(key)
+	cached, token := s.cachedMailbox(key)
 	if cached != nil {
 		page := cached.(recentMailboxPage)
 		return copyRecentMailbox(page.items), page.total, nil
@@ -478,7 +562,7 @@ func (s *Store) ListRecentArchivedMailboxMessages(
 		return nil, 0, err
 	}
 	if s.mailboxCache.cacheable(key) {
-		s.mailboxCache.put(key, epoch, recentMailboxPage{items: copyRecentMailbox(items), total: total})
+		s.mailboxCache.put(key, token, recentMailboxPage{items: copyRecentMailbox(items), total: total})
 	}
 	return items, total, nil
 }
@@ -518,7 +602,6 @@ func (s *Store) OpenArchivedContentForPreview(message domain.ArchivedMailboxMess
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Size() != message.ContentBytes {
 		_ = file.Close()
-		s.markArchivedContentMissing(message)
 		return nil, ErrNotFound
 	}
 	return file, nil

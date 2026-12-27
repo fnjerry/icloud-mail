@@ -58,6 +58,36 @@ func redactWebhookURL(raw string) string {
 	return u.String()
 }
 
+func redactWebhookPayload(raw string) string {
+	var value any
+	if err := json.Unmarshal([]byte(raw), &value); err != nil {
+		return "{}"
+	}
+	var redact func(any)
+	redact = func(v any) {
+		switch item := v.(type) {
+		case map[string]any:
+			for key, child := range item {
+				if strings.Contains(strings.ToLower(key), "otp") {
+					item[key] = "[REDACTED]"
+				} else {
+					redact(child)
+				}
+			}
+		case []any:
+			for _, child := range item {
+				redact(child)
+			}
+		}
+	}
+	redact(value)
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return "{}"
+	}
+	return string(encoded)
+}
+
 func (s *Store) migrateWebhookDeliveries(ctx context.Context, tx *sql.Tx) error {
 	for _, q := range []string{
 		`CREATE TABLE IF NOT EXISTS webhook_deliveries (
@@ -96,6 +126,10 @@ func (s *Store) migrateWebhookDeliveries(ctx context.Context, tx *sql.Tx) error 
 }
 
 func (s *Store) journalWebhookTx(ctx context.Context, tx *sql.Tx, eventID, target, payload, event string) error {
+	if _, err := s.txExecContext(ctx, tx, `DELETE FROM webhook_deliveries WHERE status='pending' AND created_at<?
+		AND NOT EXISTS (SELECT 1 FROM pool_webhook_deliveries p WHERE p.id=webhook_deliveries.id AND p.status IN ('pending','sending'))`, timestamp(s.now().Add(-24*time.Hour))); err != nil {
+		return err
+	}
 	_, err := s.txExecContext(ctx, tx, `INSERT INTO webhook_deliveries(id,event_id,event_type,client_id,target_url,payload_json,created_at)
 	SELECT id,event_id,?,client_id,?,?,created_at FROM pool_webhook_deliveries WHERE event_id=?
 	ON CONFLICT(id) DO NOTHING`, NormalizedWebhookEvent(event), redactWebhookURL(target), payload, eventID)
@@ -167,6 +201,7 @@ func (s *Store) ListWebhookDeliveries(ctx context.Context, clientID, status stri
 			return page, err
 		}
 		d.CreatedAt = time.Unix(0, created).UTC()
+		d.PayloadJSON = redactWebhookPayload(d.PayloadJSON)
 		if delivered > 0 {
 			v := time.Unix(0, delivered).UTC()
 			d.DeliveredAt = &v
@@ -269,7 +304,11 @@ func (s *Store) ReplayWebhookDelivery(ctx context.Context, id int64) error {
 	if _, err = s.txExecContext(ctx, tx, `UPDATE webhook_deliveries SET status='pending',http_status=0,error_summary='',delivered_at=0,claim_token='' WHERE id=?`, id); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.NotifyWebhookDeliveries()
+	return nil
 }
 
 func (s *Store) EnqueueSandboxWebhook(ctx context.Context, clientID string) (PoolWebhookDelivery, error) {

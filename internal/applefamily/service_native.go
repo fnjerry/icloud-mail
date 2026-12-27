@@ -9,8 +9,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"icloud-api/internal/apple"
@@ -19,11 +21,29 @@ import (
 	"icloud-api/internal/netproxy"
 )
 
+type egressRiskGuardKey struct{}
+
+type egressRiskGuard struct {
+	inGuardEgress bool
+	recorded      *atomic.Bool
+}
+
+func egressRiskGuardFromContext(ctx context.Context) (*egressRiskGuard, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	guard, ok := ctx.Value(egressRiskGuardKey{}).(*egressRiskGuard)
+	return guard, ok && guard != nil && guard.inGuardEgress
+}
+
 // checkAccountEgressAvailable performs a side-effect-free read-only preflight
 // check against the egress breaker before expensive local preparation starts.
 func (s *Service) checkAccountEgressAvailable(ctx context.Context, accountID int64) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if netproxy.ManualEgress(ctx) {
+		return nil
 	}
 	if s == nil || s.breaker == nil || s.repo == nil || accountID <= 0 {
 		return nil
@@ -40,67 +60,89 @@ func (s *Service) checkAccountEgressAvailable(ctx context.Context, accountID int
 		return err
 	}
 	identity.AccountID = account.ID
-	if s.breaker.IsOpen(identity) {
-		return ErrEgressOpen
+	if openErr := s.breaker.OpenError(identity); openErr != nil {
+		return openErr
 	}
 	return nil
 }
 
 // guardAccountEgress is intended for entry points that have not loaded an account.
 // Call finish for every granted permit, passing the actual upstream error.
-func (s *Service) guardAccountEgress(ctx context.Context, accountID int64) (func(error), error) {
+func (s *Service) guardAccountEgress(ctx context.Context, accountID int64) (context.Context, func(error), error) {
+	return s.guardAccountEgressWithMode(ctx, accountID, true)
+}
+
+// guardAccountReadOnlyEgress applies read-only anti-ban/egress guards for entry
+// points that have not loaded an account.
+func (s *Service) guardAccountReadOnlyEgress(ctx context.Context, accountID int64) (context.Context, func(error), error) {
+	return s.guardAccountEgressWithMode(ctx, accountID, false)
+}
+
+func (s *Service) guardAccountEgressWithMode(ctx context.Context, accountID int64, writeOp bool) (context.Context, func(error), error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return ctx, nil, err
 	}
 	account, err := s.repo.GetAccount(ctx, accountID)
 	if err != nil {
-		return nil, err
+		return ctx, nil, err
 	}
-	return s.guardEgress(ctx, account)
+	if writeOp {
+		return s.guardEgress(ctx, account)
+	}
+	return s.guardReadOnlyEgress(ctx, account)
 }
 
 // guardEgress uses the same account revision as the caller's transport.
-func (s *Service) guardEgress(ctx context.Context, account domain.Account) (func(error), error) {
+func (s *Service) guardEgress(ctx context.Context, account domain.Account) (context.Context, func(error), error) {
+	return s.guardEgressWithMode(ctx, account, true)
+}
+
+// guardReadOnlyEgress applies egress breaker, panic-stop, and risk-freeze guards
+// for pure read-only queries without enforcing write-only proxy/geo restrictions.
+func (s *Service) guardReadOnlyEgress(ctx context.Context, account domain.Account) (context.Context, func(error), error) {
+	return s.guardEgressWithMode(ctx, account, false)
+}
+
+func (s *Service) guardEgressWithMode(ctx context.Context, account domain.Account, writeOp bool) (context.Context, func(error), error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return ctx, nil, err
 	}
 	if domain.NormalizeMailboxType(account.MailboxType) != domain.MailboxTypeICloud {
-		return nil, ErrAccountUnavailable
+		return ctx, nil, ErrAccountUnavailable
 	}
-	if err := s.CheckAntiBanGuard(ctx, account, true); err != nil {
-		return nil, err
+	if err := s.CheckAntiBanGuard(ctx, account, writeOp); err != nil {
+		return ctx, nil, err
 	}
 	region, _ := ctx.Value(nativeRegionContextKey{}).(string)
+	guard := &egressRiskGuard{inGuardEgress: true, recorded: &atomic.Bool{}}
+	guardedCtx := context.WithValue(ctx, egressRiskGuardKey{}, guard)
 	if s.breaker == nil {
-		return func(err error) {
-			if err != nil && ctx.Err() == nil {
-				s.recordAccountRiskState(ctx, account, region, err, false)
+		return guardedCtx, func(err error) {
+			if err != nil && guardedCtx.Err() == nil && guard.recorded.CompareAndSwap(false, true) {
+				s.recordAccountRiskState(guardedCtx, account, region, err, false)
 			}
 		}, nil
 	}
 	identity, err := s.egressIdentityForAccount(account)
 	if err != nil {
-		return nil, err
+		return ctx, nil, err
 	}
 	identity.AccountID = account.ID
 	permit, err := s.breaker.begin(identity, netproxy.ManualEgress(ctx))
 	if err != nil {
-		return nil, err
+		return ctx, nil, err
 	}
-	return func(err error) {
-		if err != nil && ctx.Err() != nil {
-			err = ctx.Err()
+	return guardedCtx, func(err error) {
+		if err != nil && guardedCtx.Err() != nil {
+			err = guardedCtx.Err()
 		}
-		observation, hasObservation := ctx.Value(egressObservationKey{}).(*egressObservation)
+		observation, hasObservation := guardedCtx.Value(egressObservationKey{}).(*egressObservation)
 		if hasObservation && observation != nil {
 			observation.mu.Lock()
 			obsErr := observation.err
 			observation.mu.Unlock()
 			if obsErr != nil && !isExplicitAuthOrSessionError(err) {
-				obsCat := egressErrorCategory(obsErr)
-				replaceOnNil := obsCat != 3
-				if (err == nil && replaceOnNil) ||
-					errors.Is(err, applenative.ErrUpstreamService) ||
+				if errors.Is(err, applenative.ErrUpstreamService) ||
 					errors.Is(err, applenative.ErrStoreRejected) ||
 					errors.Is(err, applenative.ErrPurchaseUnconfirmed) {
 					err = obsErr
@@ -112,15 +154,15 @@ func (s *Service) guardEgress(ctx context.Context, account domain.Account) (func
 			isRateStatus := errors.As(err, &upstreamErr) && upstreamErr != nil && (upstreamErr.StatusCode == 429 || upstreamErr.StatusCode == 423)
 			var ne net.Error
 			if !isRateStatus && errors.As(err, &ne) && ne.Timeout() {
-				if ctx.Value(storeAutoContextKey{}) != nil ||
+				if guardedCtx.Value(storeAutoContextKey{}) != nil ||
 					(identity.Fingerprint() == "direct" && observation != nil && observation.isWroteOK()) {
 					err = context.DeadlineExceeded
 				}
 			}
 		}
 		s.breaker.ObserveWithAccount(permit, account.ID, err)
-		if err != nil {
-			s.recordAccountRiskState(ctx, account, region, err, false)
+		if err != nil && guard.recorded.CompareAndSwap(false, true) {
+			s.recordAccountRiskState(guardedCtx, account, region, err, false)
 		}
 	}, nil
 }
@@ -206,14 +248,30 @@ func unwrapPooledTransport(rt http.RoundTripper) (pooledRoundTripper, bool) {
 }
 
 type egressObservedTransport struct {
-	base   http.RoundTripper
-	pooled bool
+	base      http.RoundTripper
+	pooled    bool
+	http1Only bool
+	http1Pool func() http.RoundTripper
 }
 
 func (t egressObservedTransport) UnwrapTransport() http.RoundTripper { return t.base }
 
 func (t egressObservedTransport) WithBaseTransport(base http.RoundTripper) http.RoundTripper {
-	return egressObservedTransport{base: base, pooled: false}
+	return egressObservedTransport{base: base, pooled: false, http1Only: t.http1Only}
+}
+
+func (t egressObservedTransport) IsPooled() bool { return t.pooled }
+
+func (t egressObservedTransport) IsHTTP1Only() bool { return t.http1Only }
+
+func (t egressObservedTransport) NewHTTP1Transport() http.RoundTripper {
+	if t.http1Only {
+		return t
+	}
+	if t.http1Pool != nil {
+		return t.http1Pool()
+	}
+	return nil
 }
 
 type readCloserWrapper struct {
@@ -393,27 +451,16 @@ func (s *Service) newObservedStoreClient(ctx context.Context, account domain.Acc
 		return nil, deviceErr
 	}
 	persona := applenative.ResolveDevicePersona(identity, s.accountDeviceHeaders(ctx, account.ID, identity, nil))
-	transport, err := s.familyTransport(account)
+	proxy, requireProxy, err := s.resolveAccountEgress(ctx, account)
 	if err != nil {
 		return nil, err
 	}
-	configured := applenative.NewStoreHTTPTransport(transport)
-	var base http.RoundTripper = configured
+	transport, err := s.familyTransportHTTP1(account)
+	if err != nil {
+		return nil, err
+	}
+	base := s.familyHTTPTransport(transport)
 	name := "go_http1"
-	proxy, err := s.accountProxy(account)
-	if err != nil {
-		return nil, err
-	}
-	if configured != nil && configured.DialTLSContext == nil {
-		dialFn := configured.DialContext
-		if dialFn == nil && proxy.Endpoint != "" {
-			if err := proxy.Validate(); err != nil {
-				return nil, ErrAccountUnavailable
-			}
-			dialFn = proxy.DialContext
-		}
-		base = netproxy.WrapAppleTransportHTTP1Only(configured, dialFn)
-	}
 	// Default Store HTTP traffic to Go Safari uTLS HTTP/1.1; keep sidecar as explicit opt-in fallback.
 	canSign := s.cfg.DeviceSidecarToken != "" && s.sidecar != nil
 	useSidecar := s.cfg.StoreHTTPTransport == "sidecar"
@@ -450,21 +497,35 @@ func (s *Service) newObservedStoreClient(ctx context.Context, account domain.Acc
 			}
 			upstreamProxyURL = upAddr.String()
 		}
+		var mac []byte
+		if strings.TrimSpace(identity.IdentifierB64) != "" {
+			mac, err = s.persistentDeviceMAC(ctx, account.ID, identity)
+			if err != nil {
+				return nil, err
+			}
+		}
 		signer = signer.WithDeviceOptions(applenative.SidecarDeviceOptions{
 			ProxyURL:         proxyURL,
 			UpstreamProxyURL: upstreamProxyURL,
 			UserAgent:        persona.HardwareProfile.AKDUserAgent,
 			OSVersion:        persona.HardwareProfile.OSVersion,
-			RequireProxy:     (account.Proxy != nil && account.Proxy.Enabled) || proxyURL != "",
+			RequireProxy:     requireProxy || proxyURL != "",
 			IdentityVersion:  identity.IdentityVersion,
+			MACAddress:       mac,
 		})
 	}
 	timeout, attempts := storeClientLimits(ctx, account.ID, s.cfg.NativeTimeout)
 	if useSidecar {
-		base = signer.StoreHTTPTransport(proxyURL, timeout)
+		base = observeEgressTransport(signer.StoreHTTPTransportWithOptions(applenative.StoreHTTPTransportOptions{
+			ProxyURL:         proxyURL,
+			UpstreamProxyURL: upstreamProxyURL,
+			AccountKey:       strconv.FormatInt(account.ID, 10),
+			DirectEgress:     proxyURL == "" && upstreamProxyURL == "",
+			Timeout:          timeout,
+		}))
 		name = "sidecar_openssl"
 	}
-	client := applenative.NewStoreClient(observeEgressTransport(base), timeout)
+	client := applenative.NewStoreClient(base, timeout)
 	client.Persona = persona
 	client.MaxRetryAttempts = attempts
 	client.TransportName = name
@@ -515,7 +576,7 @@ func accountEgressIdentity(config netproxy.Config) (EgressIdentity, error) {
 // callAccountEgress observes raw errors before callers convert them to DTOs.
 func callAccountEgress[T any](ctx context.Context, s *Service, account domain.Account, operation func(context.Context) (T, error)) (result T, err error) {
 	ctx = withEgressObservation(ctx)
-	finish, err := s.guardEgress(ctx, account)
+	ctx, finish, err := s.guardEgress(ctx, account)
 	if err != nil {
 		return result, err
 	}

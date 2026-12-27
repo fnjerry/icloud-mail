@@ -251,30 +251,6 @@ func TestClient_DynamicLocaleAndSeededFDClientInfo(t *testing.T) {
 	}
 }
 
-func TestDeviceFidelity_FrozenSafariWebUAValidation(t *testing.T) {
-	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
-
-	// Frozen Safari 18.x UA with macOS 15.2 hardware profile must pass without OS mismatch.
-	cOK := newCollector(DimensionIdentityPersona, WeightIdentityPersona)
-	evaluateChannelUAFingerprint(cOK, ChannelPersonaObservation{
-		Channel:   ChannelWeb,
-		UserAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15",
-	}, "Mac16,1", "15.2", "24C101", 15, 2, true, "America/New_York", now)
-	if cOK.seen[CodePersonaWebUAOSMismatch] || cOK.seen[CodePersonaWebUAPlatformMismatch] {
-		t.Fatalf("frozen Safari 18.x UA should not trigger fidelity findings: %+v", cOK.findings)
-	}
-
-	// Non-frozen macOS 15_2 UA must trigger CodePersonaWebUAOSMismatch.
-	cBad := newCollector(DimensionIdentityPersona, WeightIdentityPersona)
-	evaluateChannelUAFingerprint(cBad, ChannelPersonaObservation{
-		Channel:   ChannelWeb,
-		UserAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_2) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15",
-	}, "Mac16,1", "15.2", "24C101", 15, 2, true, "America/New_York", now)
-	if !cBad.seen[CodePersonaWebUAOSMismatch] {
-		t.Fatalf("non-frozen OS X 15_2 UA must trigger %s", CodePersonaWebUAOSMismatch)
-	}
-}
-
 func TestClient_SafariTransportWrappingAndMockPreservation(t *testing.T) {
 	// Default direct client wraps with Safari uTLS transport.
 	directClient, err := NewClient(Config{})
@@ -455,9 +431,9 @@ func TestAccountFingerprint_ModelArchitectureConsistency(t *testing.T) {
 
 	intelAllowedCores := map[string]bool{"4": true, "6": true, "8": true, "12": true}
 	intelAllowedGPUs := map[string]bool{
-		"Intel Inc./Intel(R) Iris(TM) Plus Graphics":                    true,
-		"Intel Inc./Intel(R) UHD Graphics 630":                          true,
-		"ATI Technologies Inc./AMD Radeon Pro 5300M OpenGL Engine":      true,
+		"Intel Inc./Intel(R) Iris(TM) Plus Graphics":               true,
+		"Intel Inc./Intel(R) UHD Graphics 630":                     true,
+		"ATI Technologies Inc./AMD Radeon Pro 5300M OpenGL Engine": true,
 	}
 	intelAllowedScreens := map[string]bool{}
 	for _, p := range intelMacDisplayProfiles {

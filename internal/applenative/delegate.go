@@ -3,17 +3,17 @@ package applenative
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"howett.net/plist"
@@ -22,10 +22,97 @@ import (
 const (
 	delegateV2LoginPath           = "/setup/signin/v2/login"
 	delegatePrefpaneLoginPath     = "/setup/prefpane/loginDelegates"
-	delegateV2UserAgent           = "com.apple.iCloudHelper/282 CFNetwork/1408.0.4 Darwin/22.5.0"
 	delegateV2ClientInfoApp       = "<com.apple.AOSKit/282 (com.apple.accountsd/113)>"
 	delegatePrefpaneClientInfoApp = "<com.apple.AOSKit/282 (com.apple.iCloudHelper/282)>"
 )
+
+func delegateHelperUserAgentForVersion(osVersion, osBuild string) string {
+	build := strings.TrimSpace(osBuild)
+	if build != "" {
+		for _, preset := range devicePresets {
+			if preset.Platform == "macos" && strings.EqualFold(preset.HardwareProfile.OSBuild, build) && preset.HardwareProfile.HelperUserAgent != "" {
+				return preset.HardwareProfile.HelperUserAgent
+			}
+		}
+	}
+	ver := strings.TrimSpace(osVersion)
+	if ver != "" {
+		if known, ok := hardwareProfileForOSVersion(ver); ok && known.HelperUserAgent != "" {
+			return known.HelperUserAgent
+		}
+		// Match by major.minor prefix first (e.g. 15.4.1 -> 15.4), then major prefix (e.g. 14.7.4 -> 14.x).
+		parts := strings.Split(ver, ".")
+		if len(parts) >= 2 {
+			minorPrefix := parts[0] + "." + parts[1]
+			for _, preset := range devicePresets {
+				if preset.Platform == "macos" && preset.HardwareProfile.HelperUserAgent != "" &&
+					(preset.HardwareProfile.OSVersion == minorPrefix || strings.HasPrefix(preset.HardwareProfile.OSVersion, minorPrefix+".")) {
+					return preset.HardwareProfile.HelperUserAgent
+				}
+			}
+		}
+		majorPrefix := parts[0] + "."
+		for _, preset := range devicePresets {
+			if preset.Platform == "macos" && preset.HardwareProfile.HelperUserAgent != "" &&
+				strings.HasPrefix(preset.HardwareProfile.OSVersion, majorPrefix) {
+				return preset.HardwareProfile.HelperUserAgent
+			}
+		}
+	}
+	// Fallback by Apple build train prefix (24* -> macOS 15 / Darwin 24, 23* -> macOS 14 / Darwin 23, 22* -> macOS 13 / Darwin 22).
+	if len(build) >= 2 {
+		train := build[:2]
+		for _, preset := range devicePresets {
+			if preset.Platform == "macos" && preset.HardwareProfile.HelperUserAgent != "" &&
+				strings.HasPrefix(preset.HardwareProfile.OSBuild, train) {
+				return preset.HardwareProfile.HelperUserAgent
+			}
+		}
+	}
+	return ""
+}
+
+func delegateHelperUserAgent(clientInfo string, headers map[string]string, osBuild string) string {
+	var parsedVer, parsedBuild string
+	if ci := normalizeGSAClientInfo(clientInfo); ci != "" {
+		if profile, ok := hardwareProfileFromClientInfo(ci); ok {
+			parsedVer = profile.OSVersion
+			parsedBuild = profile.OSBuild
+		} else {
+			// Also support "<Model> <macOS;15.4.1;24E263> ..." syntax.
+			for _, segment := range strings.Split(ci, ">") {
+				segment = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(segment), "<"))
+				fields := strings.Split(segment, ";")
+				if len(fields) == 3 && (strings.EqualFold(fields[0], "Mac OS X") || strings.EqualFold(fields[0], "macOS")) {
+					parsedVer = strings.TrimSpace(fields[1])
+					parsedBuild = strings.TrimSpace(fields[2])
+					break
+				}
+			}
+		}
+	}
+	effectiveBuild := strings.TrimSpace(osBuild)
+	if effectiveBuild == "" {
+		effectiveBuild = parsedBuild
+	}
+	if ua := delegateHelperUserAgentForVersion(parsedVer, effectiveBuild); ua != "" {
+		return ua
+	}
+	if hdrInfo := normalizeGSAClientInfo(lookupFamilyHeader(headers, "X-MMe-Client-Info")); hdrInfo != "" && hdrInfo != clientInfo {
+		if profile, ok := hardwareProfileFromClientInfo(hdrInfo); ok {
+			if ua := delegateHelperUserAgentForVersion(profile.OSVersion, profile.OSBuild); ua != "" {
+				return ua
+			}
+		}
+	}
+	if suffix := providerNetworkUA.FindStringSubmatch(lookupFamilyHeader(headers, "User-Agent")); len(suffix) == 2 {
+		return "com.apple.iCloudHelper/282 " + suffix[1]
+	}
+	if def := defaultDeviceHardwareProfile().HelperUserAgent; def != "" {
+		return def
+	}
+	return nativeMailUserAgent(headers)
+}
 
 // DelegateV2Input configures a macOS /setup/prefpane/loginDelegates or /setup/signin/v2/login delegate exchange.
 type DelegateV2Input struct {
@@ -58,16 +145,223 @@ type DelegateV2Input struct {
 var ErrDelegateRejected = errors.New("NATIVE_DELEGATE_REJECTED")
 
 type DelegateError struct {
-	Code           string
-	Detail         string
-	UpstreamReason string
-	HasNAC         *bool
-	NACReason      string
-	NACSource      string
+	Code            string
+	Detail          string
+	UpstreamReason  string
+	UpstreamMessage string
+	AttemptedOrigin string
+	HasNAC          *bool
+	NACReason       string
+	NACSource       string
 }
 
 func (e *DelegateError) Error() string { return e.Code }
 func (e *DelegateError) Unwrap() error { return ErrDelegateRejected }
+
+var (
+	delegateHTMLTagRe     = regexp.MustCompile(`<[^>]*>`)
+	delegateEmailRe       = regexp.MustCompile(`(?i)\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}\b`)
+	delegateAuthSchemeRe  = regexp.MustCompile(`(?i)\b(bearer|basic|scnt|x-apple-id-session-id)\s+[^\s;,"']+`)
+	delegateSensitiveKVRe = regexp.MustCompile(`(?i)(^|[\s;,{(\[&])(["']?[a-z0-9_.\-]*(?:password|passwd|pwd|token|pet|cookie|authorization|secret|dsid|adsid|altdsid|scnt|sessionkey|session_id|gsid)[a-z0-9_.\-]*["']?)(\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?|[^\s;,}\])"']+)`)
+	delegateJWTRe         = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}\b`)
+	delegateHighEntropyRe = regexp.MustCompile(`[A-Za-z0-9+/_=-]{28,}`)
+	delegateMultiSpaceRe  = regexp.MustCompile(`\s+`)
+)
+
+func sanitizeAppleErrorSnippet(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = delegateHTMLTagRe.ReplaceAllString(s, " ")
+	s = strings.NewReplacer("<", " ", ">", " ").Replace(s)
+	s = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, s)
+	s = delegateJWTRe.ReplaceAllString(s, "[redacted]")
+	s = delegateEmailRe.ReplaceAllString(s, "[redacted-email]")
+	s = delegateAuthSchemeRe.ReplaceAllString(s, "${1} [redacted]")
+	s = delegateSensitiveKVRe.ReplaceAllString(s, "${1}${2}${3}[redacted]")
+	s = delegateHighEntropyRe.ReplaceAllStringFunc(s, func(tok string) string {
+		if strings.HasPrefix(tok, "DELEGATE_") || strings.HasPrefix(tok, "ICLOUD_") {
+			return tok
+		}
+		hasDigit, hasUpper, hasLower := false, false, false
+		for _, r := range tok {
+			switch {
+			case r >= '0' && r <= '9':
+				hasDigit = true
+			case r >= 'A' && r <= 'Z':
+				hasUpper = true
+			case r >= 'a' && r <= 'z':
+				hasLower = true
+			}
+		}
+		if hasDigit && (hasUpper || hasLower) {
+			return "[redacted]"
+		}
+		if len(tok) >= 48 && hasUpper && hasLower {
+			return "[redacted]"
+		}
+		return tok
+	})
+	s = strings.TrimSpace(delegateMultiSpaceRe.ReplaceAllString(s, " "))
+	if s == "" {
+		return ""
+	}
+	const maxBytes = 180
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes - 3
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return strings.TrimSpace(s[:cut]) + "..."
+}
+
+func sanitizeAttemptedOrigin(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	candidate := trimmed
+	if !strings.Contains(candidate, "://") {
+		candidate = "https://" + candidate
+	}
+	u, ok := allowedAppleURL(candidate, "apple.com", "icloud.com", "apple.com.cn", "icloud.com.cn")
+	if !ok || u == nil {
+		return ""
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" || strings.Contains(host, "$") {
+		return ""
+	}
+	return host
+}
+
+// DelegateUpstreamMessage returns a bounded, redacted summary of Apple's raw error text when available.
+func DelegateUpstreamMessage(err error) string {
+	var de *DelegateError
+	if !errors.As(err, &de) || de == nil {
+		return ""
+	}
+	return sanitizeAppleErrorSnippet(de.UpstreamMessage)
+}
+
+// DelegateAttemptedOrigin returns the validated Apple setup host hit by the rejected request.
+func DelegateAttemptedOrigin(err error) string {
+	var de *DelegateError
+	if !errors.As(err, &de) || de == nil {
+		return ""
+	}
+	return sanitizeAttemptedOrigin(de.AttemptedOrigin)
+}
+
+// DelegatePartitionMismatchHint reports whether Apple's rejection signals a region/partition mismatch.
+func DelegatePartitionMismatchHint(err error) bool {
+	code := DelegateDiagnosticCode(err)
+	if IsInvalidMacIdentityDelegateError(err) ||
+		IsNACRefreshFailedDelegateError(err) ||
+		strings.Contains(code, "ICLOUD_UNSUPPORTED_DEVICE") {
+		return false
+	}
+	for _, suffix := range []string{
+		"_DEVICE_ACCOUNT_LIMIT",
+		"_NOT_ICLOUD_ACCOUNT",
+		"_NOT_ACTIVATED",
+		"_ACCOUNT_LOCKED",
+		"_ACCOUNT_DISABLED",
+		"_TERMS_REQUIRED",
+		"_TERMS_UPDATE_NEEDED",
+		"_ICLOUD_UNSUPPORTED_DEVICE",
+		"_UNSUPPORTED_DEVICE",
+	} {
+		if strings.HasSuffix(code, suffix) {
+			return false
+		}
+	}
+	reason := DelegateUpstreamReason(err)
+	if reason == "wrong_partition" {
+		return true
+	}
+	if reason != "" {
+		return false
+	}
+	if strings.Contains(code, "PARTITION") || strings.Contains(code, "WRONG_REGION") {
+		return true
+	}
+	msg := DelegateUpstreamMessage(err)
+	if msg == "" {
+		return false
+	}
+	msgReason := classifyDelegateReason(msg)
+	if msgReason == "wrong_partition" {
+		return true
+	}
+	if msgReason != "" {
+		return false
+	}
+	// Only treat regional/China-mainland references as a partition mismatch when
+	// the request actually hit a non-CN host and no specific business reason matched.
+	origin := DelegateAttemptedOrigin(err)
+	lower := strings.ToLower(msg)
+	if origin != "" && !strings.HasSuffix(origin, ".icloud.com.cn") {
+		if strings.Contains(lower, "icloud.com.cn") ||
+			strings.Contains(lower, "gcbd") ||
+			strings.Contains(lower, "guizhou") ||
+			strings.Contains(lower, "china mainland") ||
+			strings.Contains(lower, "chinese mainland") ||
+			strings.Contains(msg, "云上贵州") {
+			return true
+		}
+	}
+	return false
+}
+
+// IsAccountUnactivatedDelegateError reports whether the rejection indicates an unactivated iCloud account.
+func IsAccountUnactivatedDelegateError(err error) bool {
+	switch DelegateUpstreamReason(err) {
+	case "not_icloud_account", "not_activated", "mail_not_activated":
+		return true
+	}
+	code := DelegateDiagnosticCode(err)
+	switch code {
+	case "DELEGATE_HTTP_409_NOT_ACTIVATED", "DELEGATE_ERR_NOT_ACTIVATED",
+		"DELEGATE_HTTP_409_NOT_ICLOUD_ACCOUNT", "DELEGATE_ERR_NOT_ICLOUD_ACCOUNT",
+		"DELEGATE_HTTP_409_STATUS_3001", "DELEGATE_STATUS_3001":
+		return true
+	}
+	return strings.HasSuffix(code, "_NOT_ACTIVATED") || strings.HasSuffix(code, "_NOT_ICLOUD_ACCOUNT")
+}
+
+func classifyDelegateErrorID(id string) string {
+	switch strings.ToUpper(strings.TrimSpace(id)) {
+	case "ICLOUD_UNSUPPORTED_DEVICE", "UNSUPPORTED_DEVICE":
+		return "unsupported_device"
+	case "DEVICE_ACCOUNT_LIMIT":
+		return "device_account_limit"
+	case "NOT_ICLOUD_ACCOUNT":
+		return "not_icloud_account"
+	case "NOT_ACTIVATED":
+		return "not_activated"
+	case "MAIL_NOT_ACTIVATED":
+		return "mail_not_activated"
+	case "ACCOUNT_LOCKED", "ACCOUNT_DISABLED":
+		return "account_locked"
+	case "TERMS_REQUIRED", "TERMS_UPDATE_NEEDED":
+		return "terms_required"
+	case "INVALID_MAC_IDENTITY", "3005":
+		return "invalid_mac_identity"
+	case "WRONG_PARTITION", "WRONG_REGION":
+		return "wrong_partition"
+	default:
+		return ""
+	}
+}
 
 // DelegateUpstreamReason returns Apple's classified reason independently of NAC status.
 func DelegateUpstreamReason(err error) string {
@@ -78,13 +372,20 @@ func DelegateUpstreamReason(err error) string {
 	if reason := sanitizeNACToken(de.UpstreamReason); reason != "" {
 		return reason
 	}
+	var errIDReason string
 	for _, part := range strings.FieldsFunc(de.Detail, func(r rune) bool { return r == ';' || r == ' ' }) {
 		key, value, ok := strings.Cut(part, "=")
-		if ok && (key == "reason" || key == "mme_reason") && sanitizeNACToken(value) != "" {
+		if !ok {
+			continue
+		}
+		if (key == "reason" || key == "mme_reason") && sanitizeNACToken(value) != "" {
 			return value
 		}
+		if errIDReason == "" && (key == "mme_err" || key == "err_id") {
+			errIDReason = classifyDelegateErrorID(value)
+		}
 	}
-	return ""
+	return errIDReason
 }
 
 const DelegateCodeNACRefreshFailed = "DELEGATE_ERR_NAC_REFRESH_FAILED"
@@ -184,23 +485,35 @@ func IsUnprovenInvalidMacIdentityDelegateError(err error) bool {
 	return hasNAC != nil && !*hasNAC
 }
 
+func isAmbiguousMobileMeStatus1(err error) bool {
+	code := DelegateDiagnosticCode(err)
+	if code != "DELEGATE_MOBILEME_STATUS_1" {
+		return false
+	}
+	reason := DelegateUpstreamReason(err)
+	return reason == "" || reason == "wrong_partition"
+}
+
 func isTerminalNonPartitionDelegateError(err error) bool {
 	code := DelegateDiagnosticCode(err)
 	if code == "DELEGATE_HTTP_409_ICLOUD_UNSUPPORTED_DEVICE" ||
 		code == "DELEGATE_ERR_ICLOUD_UNSUPPORTED_DEVICE" ||
 		code == "DELEGATE_HTTP_409_NOT_ACTIVATED" ||
 		code == "DELEGATE_ERR_NOT_ACTIVATED" ||
+		code == "DELEGATE_HTTP_409_NOT_ICLOUD_ACCOUNT" ||
+		code == "DELEGATE_ERR_NOT_ICLOUD_ACCOUNT" ||
 		IsInvalidMacIdentityDelegateError(err) ||
-		IsNACRefreshFailedDelegateError(err) ||
-		IsDelegateActivationTermsError(err) {
+		IsNACRefreshFailedDelegateError(err) {
 		return true
 	}
 	for _, suffix := range []string{
 		"_DEVICE_ACCOUNT_LIMIT",
 		"_NOT_ICLOUD_ACCOUNT",
+		"_NOT_ACTIVATED",
 		"_ACCOUNT_LOCKED",
 		"_ACCOUNT_DISABLED",
 		"_TERMS_REQUIRED",
+		"_TERMS_UPDATE_NEEDED",
 		"_ICLOUD_UNSUPPORTED_DEVICE",
 		"_UNSUPPORTED_DEVICE",
 	} {
@@ -209,11 +522,13 @@ func isTerminalNonPartitionDelegateError(err error) bool {
 		}
 	}
 	switch DelegateUpstreamReason(err) {
-	case "device_account_limit", "not_icloud_account", "account_locked", "terms_required", "unsupported_device", "invalid_mac_identity":
+	case "device_account_limit", "not_icloud_account", "not_activated", "mail_not_activated", "account_locked", "terms_required", "unsupported_device", "invalid_mac_identity", "server_blocking_signin":
 		return true
-	default:
+	}
+	if DelegatePartitionMismatchHint(err) {
 		return false
 	}
+	return IsDelegateActivationTermsError(err) && !isAmbiguousMobileMeStatus1(err)
 }
 
 func shouldRetryDelegateCrossPartition(idx, originsLen, statusCode int, hasRedirect, preferChina, china, needNAC bool, err error) bool {
@@ -244,7 +559,7 @@ func delegateErrorPriority(err error) int {
 	switch code := DelegateDiagnosticCode(err); {
 	case code == "":
 		return 0
-	case code == "DELEGATE_HTTP_409_ICLOUD_UNSUPPORTED_DEVICE" || code == "DELEGATE_ERR_ICLOUD_UNSUPPORTED_DEVICE":
+	case code == "DELEGATE_HTTP_409_ICLOUD_UNSUPPORTED_DEVICE" || code == "DELEGATE_ERR_ICLOUD_UNSUPPORTED_DEVICE" || code == "DELEGATE_MOBILEME_ERR_ICLOUD_UNSUPPORTED_DEVICE":
 		return 6
 	case IsUnprovenInvalidMacIdentityDelegateError(err):
 		_, nacReason, _ := DelegateNACDiagnostics(err)
@@ -260,7 +575,7 @@ func delegateErrorPriority(err error) int {
 		return 2
 	case strings.HasPrefix(code, "DELEGATE_HTTP_409_") && !strings.HasPrefix(code, "DELEGATE_HTTP_409_STATUS_") && !strings.HasPrefix(code, "DELEGATE_HTTP_409_REASON_"):
 		return 4
-	case strings.HasPrefix(code, "DELEGATE_ERR_"):
+	case strings.HasPrefix(code, "DELEGATE_ERR_") || strings.HasPrefix(code, "DELEGATE_MOBILEME_ERR_"):
 		return 4
 	default:
 		return 3
@@ -278,6 +593,17 @@ func PreferDelegateError(previous, next error) error {
 	}
 	prevPrio := delegateErrorPriority(previous)
 	nextPrio := delegateErrorPriority(next)
+	if prevPrio > 0 && nextPrio > 0 && DelegatePartitionMismatchHint(previous) && !DelegatePartitionMismatchHint(next) {
+		nextUpReason := DelegateUpstreamReason(next)
+		// When the first hop failed only because of a wrong partition and the
+		// cross-partition hop returned a concrete non-partition business rejection
+		// (by classified reason or terminal diagnostic code, even at equal/lower
+		// HTTP status priority such as 403 account_locked), always prefer the
+		// authoritative partition's rejection.
+		if (nextUpReason != "" && nextUpReason != "wrong_partition") || isTerminalNonPartitionDelegateError(next) {
+			return next
+		}
+	}
 	if prevPrio > 0 && prevPrio >= nextPrio {
 		if prevPrio == nextPrio {
 			prevUnproven := IsUnprovenInvalidMacIdentityDelegateError(previous)
@@ -285,14 +611,34 @@ func PreferDelegateError(previous, next error) error {
 			if !prevUnproven && nextUnproven {
 				return next
 			}
+			if prevUnproven && !nextUnproven {
+				return previous
+			}
+			_, prevNACReason, _ := DelegateNACDiagnostics(previous)
+			_, nextNACReason, _ := DelegateNACDiagnostics(next)
+			prevSpecificNAC := prevNACReason != "" && prevNACReason != "nac_unavailable"
+			nextSpecificNAC := nextNACReason != "" && nextNACReason != "nac_unavailable"
 			if prevUnproven && nextUnproven {
-				_, prevReason, _ := DelegateNACDiagnostics(previous)
-				_, nextReason, _ := DelegateNACDiagnostics(next)
-				prevGeneric := prevReason == "" || prevReason == "nac_unavailable"
-				nextSpecific := nextReason != "" && nextReason != "nac_unavailable"
-				if prevGeneric && nextSpecific {
+				if !prevSpecificNAC && nextSpecificNAC {
 					return next
 				}
+				if prevSpecificNAC && !nextSpecificNAC {
+					return previous
+				}
+			}
+			if IsOABSConfigNACReason(prevNACReason) && !IsOABSConfigNACReason(nextNACReason) {
+				return previous
+			}
+			if !IsOABSConfigNACReason(prevNACReason) && IsOABSConfigNACReason(nextNACReason) {
+				return next
+			}
+			prevUpReason := DelegateUpstreamReason(previous)
+			nextUpReason := DelegateUpstreamReason(next)
+			if prevUpReason == "" && nextUpReason != "" {
+				return next
+			}
+			if prevUpReason == nextUpReason && DelegateUpstreamMessage(previous) == "" && DelegateUpstreamMessage(next) != "" {
+				return next
 			}
 		}
 		return previous
@@ -305,6 +651,226 @@ type DelegateTokens struct {
 	MMEAuthToken    string
 	CloudKitToken   string
 	ServiceDataURLs map[string]string
+}
+
+type delegateAttemptState struct {
+	origin       string
+	china        bool
+	nac          []byte
+	model        string
+	osBuild      string
+	serial       string
+	platformUUID string
+}
+
+type delegateModeSpec struct {
+	errPrefix             string
+	transport             http.RoundTripper
+	timeout               time.Duration
+	forceHTTP1            bool
+	cookieJar             http.CookieJar
+	headers               map[string]string
+	email                 string
+	altDSID               string
+	pet                   string
+	region                string
+	preferredOrigin       string
+	country               string
+	nacValidation         []byte
+	nacProductName        string
+	nacOSBuild            string
+	nacSerialNumber       string
+	nacPlatformUUID       string
+	nacReason             string
+	nacSource             string
+	refreshNAC            func(context.Context) ([]byte, error)
+	refreshNACAttestation func(context.Context) (*SidecarNACAttestation, error)
+	buildRequest          func(ctx context.Context, st delegateAttemptState) (*http.Request, []byte, error)
+}
+
+func loginDelegates(ctx context.Context, spec delegateModeSpec) (DelegateTokens, error) {
+	if spec.email == "" || spec.altDSID == "" || spec.pet == "" {
+		return DelegateTokens{}, &DelegateError{Code: "DELEGATE_CREDENTIALS_MISSING"}
+	}
+	preferChina := preferChinaSetup(spec.region, spec.headers)
+	origins := delegateSetupOrigins(preferChina, spec.preferredOrigin)
+
+	rt := spec.transport
+	if spec.forceHTTP1 {
+		rt = ForceHTTP1Transport(rt, false)
+	}
+	client := nativeHTTPClient(rt, spec.timeout, false)
+	if spec.cookieJar != nil {
+		client.Jar = spec.cookieJar
+	}
+	defer closeIdleIfUnpooled(client, spec.transport)
+
+	needNAC := len(spec.nacValidation) > 0
+	activeNAC := spec.nacValidation
+	activeModel := spec.nacProductName
+	activeOSBuild := spec.nacOSBuild
+	activeSerial := spec.nacSerialNumber
+	activeSource := spec.nacSource
+	activePlatformUUID := strings.TrimSpace(spec.nacPlatformUUID)
+	alignPlatformUUID := activePlatformUUID != ""
+
+	var lastErr error
+	tried := map[string]bool{}
+	for idx := 0; idx < len(origins) && len(tried) < 3; idx++ {
+		origin := origins[idx]
+		if tried[origin] {
+			continue
+		}
+		tried[origin] = true
+		if idx > 0 && needNAC {
+			activeNAC = nil
+			if spec.refreshNACAttestation != nil {
+				att, nErr := spec.refreshNACAttestation(ctx)
+				if nErr != nil || att == nil || len(att.Validation) == 0 {
+					if errors.Is(nErr, ErrNativeTermsMismatch) {
+						return DelegateTokens{}, nErr
+					}
+					if ctx.Err() != nil {
+						return DelegateTokens{}, ctx.Err()
+					}
+					return DelegateTokens{}, PreferDelegateError(lastErr, fmt.Errorf("%w: %s_nac_refresh_failed", ErrUpstreamService, spec.errPrefix))
+				}
+				activeNAC = att.Validation
+				activeModel = att.ProductName
+				activeOSBuild = att.OSBuild
+				activeSerial = att.SerialNumber
+				activeSource = att.HardwareSource
+				if alignPlatformUUID && strings.TrimSpace(att.PlatformUUID) != "" {
+					activePlatformUUID = strings.TrimSpace(att.PlatformUUID)
+				}
+			} else {
+				if spec.refreshNAC == nil {
+					return DelegateTokens{}, PreferDelegateError(lastErr, fmt.Errorf("%w: %s_nac_refresh_unavailable", ErrUpstreamService, spec.errPrefix))
+				}
+				freshNAC, nErr := spec.refreshNAC(ctx)
+				if nErr != nil || len(freshNAC) == 0 {
+					if ctx.Err() != nil {
+						return DelegateTokens{}, ctx.Err()
+					}
+					return DelegateTokens{}, PreferDelegateError(lastErr, fmt.Errorf("%w: %s_nac_refresh_failed", ErrUpstreamService, spec.errPrefix))
+				}
+				activeNAC = freshNAC
+			}
+		}
+		china := strings.HasSuffix(origin, ".icloud.com.cn")
+
+		req, secretBuf, err := spec.buildRequest(ctx, delegateAttemptState{
+			origin:       origin,
+			china:        china,
+			nac:          activeNAC,
+			model:        activeModel,
+			osBuild:      activeOSBuild,
+			serial:       activeSerial,
+			platformUUID: activePlatformUUID,
+		})
+		if err != nil {
+			clear(secretBuf)
+			return DelegateTokens{}, err
+		}
+
+		resp, err := client.Do(req)
+		clear(secretBuf)
+		if err != nil {
+			if ctx.Err() != nil {
+				return DelegateTokens{}, ctx.Err()
+			}
+			lastErr = PreferDelegateError(lastErr, fmt.Errorf("%w: %s_net_%s", ErrUpstreamService, spec.errPrefix, origin))
+			continue
+		}
+		statusCode := resp.StatusCode
+		respHeader := resp.Header.Clone()
+		if statusCode == http.StatusTooManyRequests {
+			resp.Body.Close()
+			return DelegateTokens{}, retryError(ErrRateLimited, respHeader)
+		}
+		rawBody, readErr := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
+		resp.Body.Close()
+		if readErr != nil || int64(len(rawBody)) > 4<<20 {
+			clear(rawBody)
+			return DelegateTokens{}, fmt.Errorf("%w: %s_read_%d", ErrUpstreamService, spec.errPrefix, statusCode)
+		}
+		body := rawBody
+		if len(rawBody) > 0 && strings.EqualFold(respHeader.Get("Content-Encoding"), "gzip") {
+			decoded, gzErr := decodeBoundedGzip(rawBody, 4<<20)
+			clear(rawBody)
+			if gzErr != nil {
+				return DelegateTokens{}, fmt.Errorf("%w: %s_gzip_%d", ErrUpstreamService, spec.errPrefix, statusCode)
+			}
+			body = decoded
+		}
+		if statusCode/100 == 5 {
+			clear(body)
+			lastErr = PreferDelegateError(lastErr, fmt.Errorf("%w: %s_http_%d_%s", ErrUpstreamService, spec.errPrefix, statusCode, origin))
+			continue
+		}
+		if statusCode != http.StatusOK {
+			code := delegateFailureCodeWithHeader(statusCode, respHeader, body)
+			detail := summarizeDelegateBodyDetail(statusCode, body)
+			upMsg := extractDelegateBodyMessage(body)
+			clear(body)
+			hasRedirect := false
+			if next := delegateRedirectOrigin(respHeader.Get("X-Apple-MMe-Host")); next != "" && !tried[next] {
+				origins = append(origins, next)
+				hasRedirect = true
+			}
+			de := &DelegateError{
+				Code:            code,
+				Detail:          detail,
+				UpstreamMessage: upMsg,
+				AttemptedOrigin: sanitizeAttemptedOrigin(origin),
+			}
+			if de.UpstreamReason = DelegateUpstreamReason(de); de.UpstreamReason == "" && upMsg != "" {
+				de.UpstreamReason = classifyDelegateReason(upMsg)
+			}
+			if de.UpstreamReason == "" && DelegatePartitionMismatchHint(de) {
+				de.UpstreamReason = "wrong_partition"
+			}
+			curErr := AttachDelegateNACDiagnostics(de, len(activeNAC) > 0, spec.nacReason, activeSource)
+			lastErr = PreferDelegateError(lastErr, curErr)
+			if shouldRetryDelegateCrossPartition(idx, len(origins), statusCode, hasRedirect, preferChina, china, needNAC, curErr) {
+				continue
+			}
+			return DelegateTokens{}, lastErr
+		}
+		var doc map[string]any
+		_, uErr := plist.Unmarshal(body, &doc)
+		clear(body)
+		if uErr != nil {
+			return DelegateTokens{}, fmt.Errorf("%w: %s_plist_%s", ErrUpstreamService, spec.errPrefix, origin)
+		}
+		result, dErr := delegateTokens(doc)
+		if dErr != nil {
+			if errors.Is(dErr, ErrDelegateRejected) {
+				var de *DelegateError
+				if errors.As(dErr, &de) && de != nil {
+					if de.AttemptedOrigin == "" {
+						de.AttemptedOrigin = sanitizeAttemptedOrigin(origin)
+					}
+					if de.UpstreamReason == "" && DelegatePartitionMismatchHint(de) {
+						de.UpstreamReason = "wrong_partition"
+					}
+				}
+				curErr := AttachDelegateNACDiagnostics(dErr, len(activeNAC) > 0, spec.nacReason, activeSource)
+				lastErr = PreferDelegateError(lastErr, curErr)
+				if isTerminalNonPartitionDelegateError(curErr) || (needNAC && preferChina == china) || idx+1 >= len(origins) {
+					return DelegateTokens{}, lastErr
+				}
+				continue
+			}
+			return DelegateTokens{}, dErr
+		}
+		recordDelegatePartition(&result, china, respHeader.Get("X-Apple-I-Country"), spec.country)
+		return result, nil
+	}
+	if lastErr != nil {
+		return DelegateTokens{}, lastErr
+	}
+	return DelegateTokens{}, &DelegateError{Code: "DELEGATE_HTTP_401"}
 }
 
 func LoginDelegates(ctx context.Context, transport http.RoundTripper, timeout time.Duration, headers map[string]string, email, altDSID, pet string) (DelegateTokens, error) {
@@ -328,159 +894,79 @@ func LoginDelegatesWithRegion(ctx context.Context, transport http.RoundTripper, 
 	if country == "" {
 		country = lookupFamilyHeader(headers, "X-MMe-Country")
 	}
-	preferChina := preferChinaSetup(region, headers)
-	origins := []string{"https://setup.icloud.com", "https://setup.icloud.com.cn"}
-	if preferChina {
-		origins = []string{"https://setup.icloud.com.cn", "https://setup.icloud.com"}
-	}
-
-	client := nativeHTTPClient(transport, timeout, false)
-	defer client.CloseIdleConnections()
-
-	var lastErr error
-	tried := map[string]bool{}
-	for idx := 0; idx < len(origins) && len(tried) < 3; idx++ {
-		origin := origins[idx]
-		if tried[origin] {
-			continue
-		}
-		tried[origin] = true
-		china := strings.HasSuffix(origin, ".icloud.com.cn")
-
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, origin+"/setup/iosbuddy/loginDelegates", bytes.NewReader(payload))
-		if err != nil {
-			return DelegateTokens{}, ErrUpstreamService
-		}
-		for key, value := range headers {
-			if strings.EqualFold(key, "Authorization") || strings.EqualFold(key, "Cookie") || strings.EqualFold(key, "Content-Type") || strings.EqualFold(key, "Content-Length") || strings.EqualFold(key, "Origin") || strings.EqualFold(key, "Referer") {
-				continue
+	return loginDelegates(ctx, delegateModeSpec{
+		errPrefix: "delegate",
+		transport: transport,
+		timeout:   timeout,
+		headers:   headers,
+		email:     email,
+		altDSID:   altDSID,
+		pet:       pet,
+		region:    region,
+		country:   country,
+		buildRequest: func(ctx context.Context, st delegateAttemptState) (*http.Request, []byte, error) {
+			req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, st.origin+"/setup/iosbuddy/loginDelegates", bytes.NewReader(payload))
+			if reqErr != nil {
+				return nil, nil, ErrUpstreamService
 			}
-			if strings.EqualFold(key, "X-Mme-Client-Info") {
-				value = normalizeGSAClientInfo(value)
+			for key, value := range headers {
+				if strings.EqualFold(key, "Authorization") || strings.EqualFold(key, "Cookie") || strings.EqualFold(key, "Content-Type") || strings.EqualFold(key, "Content-Length") || strings.EqualFold(key, "Origin") || strings.EqualFold(key, "Referer") {
+					continue
+				}
+				if strings.EqualFold(key, "X-Mme-Client-Info") {
+					value = normalizeGSAClientInfo(value)
+				}
+				req.Header.Set(key, value)
 			}
-			req.Header.Set(key, value)
-		}
-		for _, pair := range [][2]string{{"X-Apple-MD", "X-Apple-I-MD"}, {"X-Apple-MD-M", "X-Apple-I-MD-M"}, {"X-Apple-MD-RINFO", "X-Apple-I-MD-RINFO"}} {
-			if value := lookupFamilyHeader(headers, pair[0]); value != "" {
-				req.Header.Set(pair[0], value)
-			} else if value := lookupFamilyHeader(headers, pair[1]); value != "" {
-				req.Header.Set(pair[0], value)
-			}
-		}
-		if ci := normalizeGSAClientInfo(lookupFamilyHeader(headers, "X-Mme-Client-Info")); ci != "" {
-			req.Header.Set("X-MMe-Client-Info", ci)
-		}
-		req.Header.Set("User-Agent", nativeMailUserAgent(headers))
-		req.Header.Set("Content-Type", "text/plist")
-		req.Header.Set("Accept-Encoding", "gzip")
-		req.Header.Set("X-Apple-ADSID", altDSID)
-		req.Header.Set("X-MMe-LoggedIn-AppleID", email)
-		if china {
-			req.Header.Set("X-MMe-Country", "CN")
-			req.Header.Set("X-MMe-Language", "zh-CN")
-			if req.Header.Get("X-Apple-I-Locale") == "" {
-				req.Header.Set("X-Apple-I-Locale", "zh_CN")
-			}
-		} else {
-			req.Header.Del("X-Apple-Requested-Partition")
-			// 全球分区保留账号真实国家码（含 CN/CHN 注册国）。
-			normCountry := normalizeDelegateCountry(country)
-			if isISO2Country(normCountry) {
-				req.Header.Set("X-MMe-Country", normCountry)
-			}
-			_, defaultLang, defaultLocale, _, _ := CountryLocaleDefaults(normCountry)
-			if req.Header.Get("X-MMe-Language") == "" {
-				if lang := primaryLanguage(lookupFamilyHeader(headers, "Accept-Language")); lang != "" {
-					req.Header.Set("X-MMe-Language", lang)
-				} else {
-					req.Header.Set("X-MMe-Language", defaultLang)
+			for _, pair := range [][2]string{{"X-Apple-MD", "X-Apple-I-MD"}, {"X-Apple-MD-M", "X-Apple-I-MD-M"}, {"X-Apple-MD-RINFO", "X-Apple-I-MD-RINFO"}} {
+				if value := lookupFamilyHeader(headers, pair[0]); value != "" {
+					req.Header.Set(pair[0], value)
+				} else if value := lookupFamilyHeader(headers, pair[1]); value != "" {
+					req.Header.Set(pair[0], value)
 				}
 			}
-			if req.Header.Get("X-Apple-I-Locale") == "" {
-				if loc := lookupFamilyHeader(headers, "X-Apple-Locale"); loc != "" {
-					req.Header.Set("X-Apple-I-Locale", loc)
-				} else {
-					req.Header.Set("X-Apple-I-Locale", defaultLocale)
+			if ci := normalizeGSAClientInfo(lookupFamilyHeader(headers, "X-Mme-Client-Info")); ci != "" {
+				req.Header.Set("X-MMe-Client-Info", ci)
+			}
+			req.Header.Set("User-Agent", nativeMailUserAgent(headers))
+			req.Header.Set("Content-Type", "text/plist")
+			req.Header.Set("Accept-Encoding", "gzip")
+			req.Header.Set("X-Apple-ADSID", altDSID)
+			req.Header.Set("X-MMe-LoggedIn-AppleID", email)
+			if st.china {
+				req.Header.Set("X-Apple-Requested-Partition", "1")
+				req.Header.Set("X-MMe-Country", "CN")
+				req.Header.Set("X-MMe-Language", "zh-CN")
+				if req.Header.Get("X-Apple-I-Locale") == "" {
+					req.Header.Set("X-Apple-I-Locale", "zh_CN")
+				}
+			} else {
+				req.Header.Del("X-Apple-Requested-Partition")
+				// 全球分区保留账号真实国家码（含 CN/CHN 注册国）。
+				normCountry := normalizeDelegateCountry(country)
+				if isISO2Country(normCountry) {
+					req.Header.Set("X-MMe-Country", normCountry)
+				}
+				_, defaultLang, defaultLocale, _, _ := CountryLocaleDefaults(normCountry)
+				if req.Header.Get("X-MMe-Language") == "" {
+					if lang := primaryLanguage(lookupFamilyHeader(headers, "Accept-Language")); lang != "" {
+						req.Header.Set("X-MMe-Language", lang)
+					} else {
+						req.Header.Set("X-MMe-Language", defaultLang)
+					}
+				}
+				if req.Header.Get("X-Apple-I-Locale") == "" {
+					if loc := lookupFamilyHeader(headers, "X-Apple-Locale"); loc != "" {
+						req.Header.Set("X-Apple-I-Locale", loc)
+					} else {
+						req.Header.Set("X-Apple-I-Locale", defaultLocale)
+					}
 				}
 			}
-		}
-		req.SetBasicAuth(email, pet)
-
-		resp, err := client.Do(req)
-		if err != nil {
-			if ctx.Err() != nil {
-				return DelegateTokens{}, ctx.Err()
-			}
-			lastErr = PreferDelegateError(lastErr, fmt.Errorf("%w: delegate_net_%s", ErrUpstreamService, origin))
-			continue
-		}
-		statusCode := resp.StatusCode
-		respHeader := resp.Header.Clone()
-		if statusCode == http.StatusTooManyRequests {
-			resp.Body.Close()
-			return DelegateTokens{}, retryError(ErrRateLimited, respHeader)
-		}
-		const maxBody = 4 << 20
-		rawBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
-		resp.Body.Close()
-		if readErr != nil || len(rawBody) > maxBody {
-			clear(rawBody)
-			return DelegateTokens{}, fmt.Errorf("%w: delegate_read_%d", ErrUpstreamService, statusCode)
-		}
-		if statusCode/100 == 5 {
-			clear(rawBody)
-			lastErr = PreferDelegateError(lastErr, fmt.Errorf("%w: delegate_http_%d_%s", ErrUpstreamService, statusCode, origin))
-			continue
-		}
-		body := rawBody
-		if len(rawBody) > 0 && strings.EqualFold(respHeader.Get("Content-Encoding"), "gzip") {
-			body, readErr = decodeBoundedGzip(rawBody, maxBody)
-			clear(rawBody)
-			if readErr != nil && statusCode == http.StatusOK {
-				return DelegateTokens{}, fmt.Errorf("%w: delegate_gzip_%d", ErrUpstreamService, statusCode)
-			}
-		}
-		if statusCode != http.StatusOK {
-			code := delegateFailureCodeWithHeader(statusCode, respHeader, body)
-			detail := summarizeDelegateBodyDetail(statusCode, body)
-			clear(body)
-			hasRedirect := false
-			if next := delegateRedirectOrigin(respHeader.Get("X-Apple-MMe-Host")); next != "" && !tried[next] {
-				origins = append(origins, next)
-				hasRedirect = true
-			}
-			curErr := AttachDelegateNACDiagnostics(&DelegateError{Code: code, Detail: detail}, false, "", "")
-			lastErr = PreferDelegateError(lastErr, curErr)
-			if shouldRetryDelegateCrossPartition(idx, len(origins), statusCode, hasRedirect, preferChina, china, false, curErr) {
-				continue
-			}
-			return DelegateTokens{}, lastErr
-		}
-		var doc map[string]any
-		_, uErr := plist.Unmarshal(body, &doc)
-		clear(body)
-		if uErr != nil {
-			return DelegateTokens{}, fmt.Errorf("%w: delegate_plist_%s", ErrUpstreamService, origin)
-		}
-		result, dErr := delegateTokens(doc)
-		if dErr != nil {
-			if errors.Is(dErr, ErrDelegateRejected) {
-				curErr := AttachDelegateNACDiagnostics(dErr, false, "", "")
-				lastErr = PreferDelegateError(lastErr, curErr)
-				if isTerminalNonPartitionDelegateError(curErr) || idx+1 >= len(origins) {
-					return DelegateTokens{}, lastErr
-				}
-				continue
-			}
-			return DelegateTokens{}, dErr
-		}
-		recordDelegatePartition(&result, china, respHeader.Get("X-Apple-I-Country"), country)
-		return result, nil
-	}
-	if lastErr != nil {
-		return DelegateTokens{}, lastErr
-	}
-	return DelegateTokens{}, &DelegateError{Code: "DELEGATE_HTTP_401"}
+			req.SetBasicAuth(email, pet)
+			return req, nil, nil
+		},
+	})
 }
 
 func delegateSetupOrigins(preferChina bool, preferredOrigin string) []string {
@@ -505,8 +991,7 @@ func applyAlignedNACPlatformUUID(req *http.Request, platformUUID string) {
 		return
 	}
 	req.Header.Set("X-Mme-Device-Id", clean)
-	sum := sha256.Sum256([]byte(strings.ToUpper(clean)))
-	lu := hex.EncodeToString(sum[:])
+	lu := anisetteMDLUFromUUID(clean)
 	req.Header.Set("X-Apple-I-MD-LU", lu)
 	if req.Header.Get("X-Apple-MD-LU") != "" {
 		req.Header.Set("X-Apple-MD-LU", lu)
@@ -534,79 +1019,65 @@ func ensureTermsAcceptedCookie(jar http.CookieJar, req *http.Request) {
 	req.AddCookie(&http.Cookie{Name: "termsAccepted", Value: "true"})
 }
 
+func applyMacDelegateCommonHeaders(req *http.Request, input DelegateV2Input, st delegateAttemptState, altDSID, email, pet, clientInfoApp string, setLoggedInHeader bool) {
+	applyNativeAnisetteAndDeviceHeaders(req, input.Headers, input.DeviceID, clientInfoApp, st.china)
+	req.Header.Set("Content-Type", "text/plist")
+	req.Header.Set("Accept-Encoding", "gzip")
+	req.Header.Set("X-Apple-ADSID", altDSID)
+	if setLoggedInHeader {
+		req.Header.Set("X-MMe-LoggedIn-AppleID", email)
+	}
+	if input.TermsAccepted {
+		ensureTermsAcceptedCookie(input.CookieJar, req)
+	}
+	if acceptedHdr := strings.TrimSpace(input.AcceptedTermsHeader); acceptedHdr != "" {
+		req.Header.Set("X-Apple-I-Accepted-Terms", acceptedHdr)
+	}
+	if len(st.nac) > 0 {
+		req.Header.Set("X-Mme-Nas-Qualify", base64.StdEncoding.EncodeToString(st.nac))
+		applyNACPersonaHeaders(req, st.model, st.osBuild, st.serial, clientInfoApp)
+		if st.platformUUID != "" {
+			applyAlignedNACPlatformUUID(req, st.platformUUID)
+		}
+	}
+	req.Header.Set("User-Agent", delegateHelperUserAgent(req.Header.Get("X-MMe-Client-Info"), input.Headers, st.osBuild))
+	req.SetBasicAuth(email, pet)
+}
+
+func newMacDelegateModeSpec(errPrefix string, input DelegateV2Input, buildRequest func(context.Context, delegateAttemptState) (*http.Request, []byte, error)) delegateModeSpec {
+	return delegateModeSpec{
+		errPrefix:             errPrefix,
+		transport:             input.Transport,
+		timeout:               input.Timeout,
+		forceHTTP1:            true,
+		cookieJar:             input.CookieJar,
+		headers:               input.Headers,
+		email:                 strings.TrimSpace(input.Email),
+		altDSID:               strings.TrimSpace(input.AltDSID),
+		pet:                   strings.TrimSpace(input.PET),
+		region:                input.Region,
+		preferredOrigin:       input.PreferredOrigin,
+		country:               lookupFamilyHeader(input.Headers, "X-Apple-I-Country"),
+		nacValidation:         input.NACValidation,
+		nacProductName:        input.NACProductName,
+		nacOSBuild:            input.NACOSBuild,
+		nacSerialNumber:       input.NACSerialNumber,
+		nacPlatformUUID:       input.NACPlatformUUID,
+		nacReason:             input.NACReason,
+		nacSource:             input.NACSource,
+		refreshNAC:            input.RefreshNAC,
+		refreshNACAttestation: input.RefreshNACAttestation,
+		buildRequest:          buildRequest,
+	}
+}
+
 // LoginDelegatesPrefpane calls Apple's macOS /setup/prefpane/loginDelegates endpoint
 // with iCloudHelper client headers, termsAccepted cookie, and fresh X-Mme-Nas-Qualify validation.
 func LoginDelegatesPrefpane(ctx context.Context, input DelegateV2Input) (DelegateTokens, error) {
 	email := strings.TrimSpace(input.Email)
 	altDSID := strings.TrimSpace(input.AltDSID)
 	pet := strings.TrimSpace(input.PET)
-	if email == "" || altDSID == "" || pet == "" {
-		return DelegateTokens{}, &DelegateError{Code: "DELEGATE_CREDENTIALS_MISSING"}
-	}
-
-	country := lookupFamilyHeader(input.Headers, "X-Apple-I-Country")
-	preferChina := preferChinaSetup(input.Region, input.Headers)
-	origins := delegateSetupOrigins(preferChina, input.PreferredOrigin)
-
-	client := nativeHTTPClient(ForceHTTP1Transport(input.Transport, false), input.Timeout, false)
-	if input.CookieJar != nil {
-		client.Jar = input.CookieJar
-	}
-	defer client.CloseIdleConnections()
-
-	needNAC := len(input.NACValidation) > 0
-	activeNAC := input.NACValidation
-	activeModel := input.NACProductName
-	activeOSBuild := input.NACOSBuild
-	activeSerial := input.NACSerialNumber
-	activeSource := input.NACSource
-	activePlatformUUID := strings.TrimSpace(input.NACPlatformUUID)
-	alignPlatformUUID := activePlatformUUID != ""
-	var lastErr error
-	tried := map[string]bool{}
-	for idx := 0; idx < len(origins) && len(tried) < 3; idx++ {
-		origin := origins[idx]
-		if tried[origin] {
-			continue
-		}
-		tried[origin] = true
-		if idx > 0 && needNAC {
-			activeNAC = nil
-			if input.RefreshNACAttestation != nil {
-				att, nErr := input.RefreshNACAttestation(ctx)
-				if nErr != nil || att == nil || len(att.Validation) == 0 {
-					if errors.Is(nErr, ErrNativeTermsMismatch) {
-						return DelegateTokens{}, nErr
-					}
-					if ctx.Err() != nil {
-						return DelegateTokens{}, ctx.Err()
-					}
-					return DelegateTokens{}, PreferDelegateError(lastErr, fmt.Errorf("%w: delegate_prefpane_nac_refresh_failed", ErrUpstreamService))
-				}
-				activeNAC = att.Validation
-				activeModel = att.ProductName
-				activeOSBuild = att.OSBuild
-				activeSerial = att.SerialNumber
-				activeSource = att.HardwareSource
-				if alignPlatformUUID && strings.TrimSpace(att.PlatformUUID) != "" {
-					activePlatformUUID = strings.TrimSpace(att.PlatformUUID)
-				}
-			} else {
-				if input.RefreshNAC == nil {
-					return DelegateTokens{}, PreferDelegateError(lastErr, fmt.Errorf("%w: delegate_prefpane_nac_refresh_unavailable", ErrUpstreamService))
-				}
-				freshNAC, nErr := input.RefreshNAC(ctx)
-				if nErr != nil || len(freshNAC) == 0 {
-					if ctx.Err() != nil {
-						return DelegateTokens{}, ctx.Err()
-					}
-					return DelegateTokens{}, PreferDelegateError(lastErr, fmt.Errorf("%w: delegate_prefpane_nac_refresh_failed", ErrUpstreamService))
-				}
-				activeNAC = freshNAC
-			}
-		}
-		china := strings.HasSuffix(origin, ".icloud.com.cn")
-
+	return loginDelegates(ctx, newMacDelegateModeSpec("delegate_prefpane", input, func(ctx context.Context, st delegateAttemptState) (*http.Request, []byte, error) {
 		payload, err := plist.Marshal(map[string]any{
 			"apple-id":  email,
 			"password":  pet,
@@ -614,100 +1085,15 @@ func LoginDelegatesPrefpane(ctx context.Context, input DelegateV2Input) (Delegat
 			"delegates": map[string]any{"com.apple.mobileme": map[string]any{}},
 		}, plist.XMLFormat)
 		if err != nil {
-			return DelegateTokens{}, ErrUpstreamService
+			return nil, nil, ErrUpstreamService
 		}
-
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, origin+delegatePrefpaneLoginPath, bytes.NewReader(payload))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, st.origin+delegatePrefpaneLoginPath, bytes.NewReader(payload))
 		if err != nil {
-			clear(payload)
-			return DelegateTokens{}, ErrUpstreamService
+			return nil, payload, ErrUpstreamService
 		}
-		applyNativeAnisetteAndDeviceHeaders(req, input.Headers, input.DeviceID, delegatePrefpaneClientInfoApp, china)
-		req.Header.Set("User-Agent", delegateV2UserAgent)
-		req.Header.Set("Content-Type", "text/plist")
-		req.Header.Set("Accept-Encoding", "gzip")
-		req.Header.Set("X-Apple-ADSID", altDSID)
-		if input.TermsAccepted {
-			ensureTermsAcceptedCookie(input.CookieJar, req)
-		}
-		if acceptedHdr := strings.TrimSpace(input.AcceptedTermsHeader); acceptedHdr != "" {
-			req.Header.Set("X-Apple-I-Accepted-Terms", acceptedHdr)
-		}
-		if len(activeNAC) > 0 {
-			req.Header.Set("X-Mme-Nas-Qualify", base64.StdEncoding.EncodeToString(activeNAC))
-			applyNACPersonaHeaders(req, activeModel, activeOSBuild, activeSerial, delegatePrefpaneClientInfoApp)
-			if activePlatformUUID != "" {
-				applyAlignedNACPlatformUUID(req, activePlatformUUID)
-			}
-		}
-		req.SetBasicAuth(email, pet)
-
-		resp, err := client.Do(req)
-		clear(payload)
-		if err != nil {
-			if ctx.Err() != nil {
-				return DelegateTokens{}, ctx.Err()
-			}
-			lastErr = PreferDelegateError(lastErr, fmt.Errorf("%w: delegate_prefpane_net_%s", ErrUpstreamService, origin))
-			continue
-		}
-		statusCode := resp.StatusCode
-		respHeader := resp.Header.Clone()
-		if statusCode == http.StatusTooManyRequests {
-			resp.Body.Close()
-			return DelegateTokens{}, retryError(ErrRateLimited, respHeader)
-		}
-		body, readErr := readBoundedMaybeGzip(resp, 4<<20)
-		resp.Body.Close()
-		if readErr != nil {
-			return DelegateTokens{}, fmt.Errorf("%w: delegate_prefpane_read_%d", ErrUpstreamService, statusCode)
-		}
-		if statusCode/100 == 5 {
-			clear(body)
-			lastErr = PreferDelegateError(lastErr, fmt.Errorf("%w: delegate_prefpane_http_%d_%s", ErrUpstreamService, statusCode, origin))
-			continue
-		}
-		if statusCode != http.StatusOK {
-			code := delegateFailureCodeWithHeader(statusCode, respHeader, body)
-			detail := summarizeDelegateBodyDetail(statusCode, body)
-			clear(body)
-			hasRedirect := false
-			if next := delegateRedirectOrigin(respHeader.Get("X-Apple-MMe-Host")); next != "" && !tried[next] {
-				origins = append(origins, next)
-				hasRedirect = true
-			}
-			curErr := AttachDelegateNACDiagnostics(&DelegateError{Code: code, Detail: detail}, len(activeNAC) > 0, input.NACReason, activeSource)
-			lastErr = PreferDelegateError(lastErr, curErr)
-			if shouldRetryDelegateCrossPartition(idx, len(origins), statusCode, hasRedirect, preferChina, china, needNAC, curErr) {
-				continue
-			}
-			return DelegateTokens{}, lastErr
-		}
-		var doc map[string]any
-		_, uErr := plist.Unmarshal(body, &doc)
-		clear(body)
-		if uErr != nil {
-			return DelegateTokens{}, fmt.Errorf("%w: delegate_prefpane_plist_%s", ErrUpstreamService, origin)
-		}
-		result, dErr := delegateTokens(doc)
-		if dErr != nil {
-			if errors.Is(dErr, ErrDelegateRejected) {
-				curErr := AttachDelegateNACDiagnostics(dErr, len(activeNAC) > 0, input.NACReason, activeSource)
-				lastErr = PreferDelegateError(lastErr, curErr)
-				if isTerminalNonPartitionDelegateError(curErr) || (needNAC && preferChina == china) || idx+1 >= len(origins) {
-					return DelegateTokens{}, lastErr
-				}
-				continue
-			}
-			return DelegateTokens{}, dErr
-		}
-		recordDelegatePartition(&result, china, respHeader.Get("X-Apple-I-Country"), country)
-		return result, nil
-	}
-	if lastErr != nil {
-		return DelegateTokens{}, lastErr
-	}
-	return DelegateTokens{}, &DelegateError{Code: "DELEGATE_HTTP_401"}
+		applyMacDelegateCommonHeaders(req, input, st, altDSID, email, pet, delegatePrefpaneClientInfoApp, false)
+		return req, payload, nil
+	}))
 }
 
 // LoginDelegatesV2 calls Apple's macOS /setup/signin/v2/login endpoint with
@@ -717,13 +1103,7 @@ func LoginDelegatesV2(ctx context.Context, input DelegateV2Input) (DelegateToken
 	email := strings.TrimSpace(input.Email)
 	altDSID := strings.TrimSpace(input.AltDSID)
 	pet := strings.TrimSpace(input.PET)
-	if email == "" || altDSID == "" || pet == "" {
-		return DelegateTokens{}, &DelegateError{Code: "DELEGATE_CREDENTIALS_MISSING"}
-	}
-
 	country := lookupFamilyHeader(input.Headers, "X-Apple-I-Country")
-	preferChina := preferChinaSetup(input.Region, input.Headers)
-	origins := delegateSetupOrigins(preferChina, input.PreferredOrigin)
 
 	tz := strings.TrimSpace(input.Timezone)
 	if tz == "" {
@@ -738,68 +1118,10 @@ func LoginDelegatesV2(ctx context.Context, input DelegateV2Input) (DelegateToken
 		tz = "UTC"
 	}
 
-	client := nativeHTTPClient(ForceHTTP1Transport(input.Transport, false), input.Timeout, false)
-	if input.CookieJar != nil {
-		client.Jar = input.CookieJar
-	}
-	defer client.CloseIdleConnections()
-
-	needNAC := len(input.NACValidation) > 0
-	activeNAC := input.NACValidation
-	activeModel := input.NACProductName
-	activeOSBuild := input.NACOSBuild
-	activeSerial := input.NACSerialNumber
-	activeSource := input.NACSource
-	activePlatformUUID := strings.TrimSpace(input.NACPlatformUUID)
-	alignPlatformUUID := activePlatformUUID != ""
-	var lastErr error
-	tried := map[string]bool{}
-	for idx := 0; idx < len(origins) && len(tried) < 3; idx++ {
-		origin := origins[idx]
-		if tried[origin] {
-			continue
-		}
-		tried[origin] = true
-		if idx > 0 && needNAC {
-			activeNAC = nil
-			if input.RefreshNACAttestation != nil {
-				att, nErr := input.RefreshNACAttestation(ctx)
-				if nErr != nil || att == nil || len(att.Validation) == 0 {
-					if errors.Is(nErr, ErrNativeTermsMismatch) {
-						return DelegateTokens{}, nErr
-					}
-					if ctx.Err() != nil {
-						return DelegateTokens{}, ctx.Err()
-					}
-					return DelegateTokens{}, PreferDelegateError(lastErr, fmt.Errorf("%w: delegate_v2_nac_refresh_failed", ErrUpstreamService))
-				}
-				activeNAC = att.Validation
-				activeModel = att.ProductName
-				activeOSBuild = att.OSBuild
-				activeSerial = att.SerialNumber
-				activeSource = att.HardwareSource
-				if alignPlatformUUID && strings.TrimSpace(att.PlatformUUID) != "" {
-					activePlatformUUID = strings.TrimSpace(att.PlatformUUID)
-				}
-			} else {
-				if input.RefreshNAC == nil {
-					return DelegateTokens{}, PreferDelegateError(lastErr, fmt.Errorf("%w: delegate_v2_nac_refresh_unavailable", ErrUpstreamService))
-				}
-				freshNAC, nErr := input.RefreshNAC(ctx)
-				if nErr != nil || len(freshNAC) == 0 {
-					if ctx.Err() != nil {
-						return DelegateTokens{}, ctx.Err()
-					}
-					return DelegateTokens{}, PreferDelegateError(lastErr, fmt.Errorf("%w: delegate_v2_nac_refresh_failed", ErrUpstreamService))
-				}
-				activeNAC = freshNAC
-			}
-		}
-		china := strings.HasSuffix(origin, ".icloud.com.cn")
-
+	return loginDelegates(ctx, newMacDelegateModeSpec("delegate_v2", input, func(ctx context.Context, st delegateAttemptState) (*http.Request, []byte, error) {
 		lang := strings.TrimSpace(input.Language)
 		if lang == "" {
-			if china {
+			if st.china {
 				lang = "zh-CN"
 			} else if explicit := primaryLanguage(lookupFamilyHeader(input.Headers, "Accept-Language")); explicit != "" {
 				lang = explicit
@@ -819,101 +1141,15 @@ func LoginDelegatesV2(ctx context.Context, input DelegateV2Input) (DelegateToken
 			},
 		}, plist.XMLFormat)
 		if err != nil {
-			return DelegateTokens{}, ErrUpstreamService
+			return nil, nil, ErrUpstreamService
 		}
-
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, origin+delegateV2LoginPath, bytes.NewReader(payload))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, st.origin+delegateV2LoginPath, bytes.NewReader(payload))
 		if err != nil {
-			clear(payload)
-			return DelegateTokens{}, ErrUpstreamService
+			return nil, payload, ErrUpstreamService
 		}
-		applyNativeAnisetteAndDeviceHeaders(req, input.Headers, input.DeviceID, delegateV2ClientInfoApp, china)
-		req.Header.Set("User-Agent", delegateV2UserAgent)
-		req.Header.Set("Content-Type", "text/plist")
-		req.Header.Set("Accept-Encoding", "gzip")
-		req.Header.Set("X-Apple-ADSID", altDSID)
-		req.Header.Set("X-MMe-LoggedIn-AppleID", email)
-		if input.TermsAccepted {
-			ensureTermsAcceptedCookie(input.CookieJar, req)
-		}
-		if len(activeNAC) > 0 {
-			req.Header.Set("X-Mme-Nas-Qualify", base64.StdEncoding.EncodeToString(activeNAC))
-			applyNACPersonaHeaders(req, activeModel, activeOSBuild, activeSerial, delegateV2ClientInfoApp)
-			if activePlatformUUID != "" {
-				applyAlignedNACPlatformUUID(req, activePlatformUUID)
-			}
-		}
-		if acceptedHdr := strings.TrimSpace(input.AcceptedTermsHeader); acceptedHdr != "" {
-			req.Header.Set("X-Apple-I-Accepted-Terms", acceptedHdr)
-		}
-		req.SetBasicAuth(email, pet)
-
-		resp, err := client.Do(req)
-		clear(payload)
-		if err != nil {
-			if ctx.Err() != nil {
-				return DelegateTokens{}, ctx.Err()
-			}
-			lastErr = PreferDelegateError(lastErr, fmt.Errorf("%w: delegate_v2_net_%s", ErrUpstreamService, origin))
-			continue
-		}
-		statusCode := resp.StatusCode
-		respHeader := resp.Header.Clone()
-		if statusCode == http.StatusTooManyRequests {
-			resp.Body.Close()
-			return DelegateTokens{}, retryError(ErrRateLimited, respHeader)
-		}
-		body, readErr := readBoundedMaybeGzip(resp, 4<<20)
-		resp.Body.Close()
-		if readErr != nil {
-			return DelegateTokens{}, fmt.Errorf("%w: delegate_v2_read_%d", ErrUpstreamService, statusCode)
-		}
-		if statusCode/100 == 5 {
-			clear(body)
-			lastErr = PreferDelegateError(lastErr, fmt.Errorf("%w: delegate_v2_http_%d_%s", ErrUpstreamService, statusCode, origin))
-			continue
-		}
-		if statusCode != http.StatusOK {
-			code := delegateFailureCodeWithHeader(statusCode, respHeader, body)
-			detail := summarizeDelegateBodyDetail(statusCode, body)
-			clear(body)
-			hasRedirect := false
-			if next := delegateRedirectOrigin(respHeader.Get("X-Apple-MMe-Host")); next != "" && !tried[next] {
-				origins = append(origins, next)
-				hasRedirect = true
-			}
-			curErr := AttachDelegateNACDiagnostics(&DelegateError{Code: code, Detail: detail}, len(activeNAC) > 0, input.NACReason, activeSource)
-			lastErr = PreferDelegateError(lastErr, curErr)
-			if shouldRetryDelegateCrossPartition(idx, len(origins), statusCode, hasRedirect, preferChina, china, needNAC, curErr) {
-				continue
-			}
-			return DelegateTokens{}, lastErr
-		}
-		var doc map[string]any
-		_, uErr := plist.Unmarshal(body, &doc)
-		clear(body)
-		if uErr != nil {
-			return DelegateTokens{}, fmt.Errorf("%w: delegate_v2_plist_%s", ErrUpstreamService, origin)
-		}
-		result, dErr := delegateTokens(doc)
-		if dErr != nil {
-			if errors.Is(dErr, ErrDelegateRejected) {
-				curErr := AttachDelegateNACDiagnostics(dErr, len(activeNAC) > 0, input.NACReason, activeSource)
-				lastErr = PreferDelegateError(lastErr, curErr)
-				if isTerminalNonPartitionDelegateError(curErr) || (needNAC && preferChina == china) || idx+1 >= len(origins) {
-					return DelegateTokens{}, lastErr
-				}
-				continue
-			}
-			return DelegateTokens{}, dErr
-		}
-		recordDelegatePartition(&result, china, respHeader.Get("X-Apple-I-Country"), country)
-		return result, nil
-	}
-	if lastErr != nil {
-		return DelegateTokens{}, lastErr
-	}
-	return DelegateTokens{}, &DelegateError{Code: "DELEGATE_HTTP_401"}
+		applyMacDelegateCommonHeaders(req, input, st, altDSID, email, pet, delegateV2ClientInfoApp, true)
+		return req, payload, nil
+	}))
 }
 
 // IsDelegateActivationTermsError reports whether a LoginDelegates / LoginDelegatesV2
@@ -947,10 +1183,6 @@ func delegateRedirectOrigin(host string) string {
 		return ""
 	}
 	return nativeOriginFromEndpoint("https://" + rawHost)
-}
-
-func delegateFailureCode(status int, body []byte) string {
-	return delegateFailureCodeWithHeader(status, nil, body)
 }
 
 func delegateFailureCodeWithHeader(status int, hdr http.Header, body []byte) string {
@@ -1040,27 +1272,127 @@ func classifyDelegateReason(raw string) string {
 	case strings.Contains(lower, "cannot create another icloud account"),
 		strings.Contains(lower, "maximum number of free accounts"):
 		return "device_account_limit"
-	case strings.Contains(lower, "not an icloud account"):
+	case strings.Contains(lower, "not an icloud account"),
+		strings.Contains(lower, "not a mobileme account"),
+		strings.Contains(lower, "cannot use icloud"):
 		return "not_icloud_account"
+	case strings.Contains(lower, "not activated"),
+		strings.Contains(lower, "unactivated"),
+		strings.Contains(lower, "account is not active"),
+		strings.Contains(lower, "setup incomplete"),
+		strings.Contains(lower, "set up icloud"),
+		strings.Contains(lower, "sign in on an ios"),
+		strings.Contains(lower, "must be created on"),
+		strings.Contains(lower, "no icloud account"):
+		return "not_activated"
 	case strings.Contains(lower, "verify the identity of this mac"),
 		strings.Contains(lower, "validation data"),
 		strings.Contains(lower, "invalid_mac_identity"):
 		return "invalid_mac_identity"
 	case strings.Contains(lower, "server problem is blocking"):
 		return "server_blocking_signin"
-	case strings.Contains(lower, "terms"):
+	case strings.Contains(lower, "terms"),
+		strings.Contains(lower, "agreement"),
+		strings.Contains(lower, "t&c"):
 		return "terms_required"
+	case strings.Contains(lower, "no mail"),
+		strings.Contains(lower, "mail not enabled"),
+		strings.Contains(lower, "create an icloud email"),
+		strings.Contains(lower, "icloud mail is not"):
+		return "mail_not_activated"
 	case strings.Contains(lower, "unsupported"):
 		return "unsupported_device"
 	case strings.Contains(lower, "locked"),
 		strings.Contains(lower, "disabled"):
 		return "account_locked"
+	case strings.Contains(lower, "wrong partition"),
+		strings.Contains(lower, "different partition"),
+		strings.Contains(lower, "wrong region"):
+		return "wrong_partition"
 	case strings.Contains(lower, "unauthorized"),
 		strings.Contains(lower, "authentication"):
 		return "auth_rejected"
 	default:
 		return ""
 	}
+}
+
+func firstNonEmptyDelegateText(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(delegateStatusString(m[k])); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func extractDelegateDocMessage(doc map[string]any) string {
+	if len(doc) == 0 {
+		return ""
+	}
+	textKeys := []string{"status-message", "error-message", "description", "localizedError", "message", "protocolMessage"}
+	extractBlock := func(block map[string]any) string {
+		if len(block) == 0 {
+			return ""
+		}
+		title := sanitizeAppleErrorSnippet(firstNonEmptyDelegateText(block, "title", "errorTitle"))
+		msg := sanitizeAppleErrorSnippet(firstNonEmptyDelegateText(block, textKeys...))
+		switch {
+		case title != "" && msg != "" && !strings.Contains(strings.ToLower(msg), strings.ToLower(title)):
+			return sanitizeAppleErrorSnippet(title + ": " + msg)
+		case msg != "":
+			return msg
+		default:
+			return title
+		}
+	}
+	if mme := familyObject(familyObject(doc["delegates"])["com.apple.mobileme"]); len(mme) > 0 {
+		if m := extractBlock(mme); m != "" {
+			return m
+		}
+	}
+	return extractBlock(doc)
+}
+
+func extractDelegateBodyMessage(body []byte) string {
+	if len(body) == 0 {
+		return ""
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(body, &doc); err == nil && len(doc) > 0 {
+		if m := extractDelegateDocMessage(doc); m != "" {
+			return m
+		}
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	if trimmed[0] == '{' {
+		var jdoc map[string]any
+		if err := json.Unmarshal(trimmed, &jdoc); err == nil && len(jdoc) > 0 {
+			if m := extractDelegateDocMessage(jdoc); m != "" {
+				return m
+			}
+			if reason := sanitizeAppleErrorSnippet(firstNonEmptyDelegateText(jdoc, "errorMessage", "statusMessage", "reason", "error")); reason != "" {
+				return reason
+			}
+		}
+		// Never fall back to echoing raw JSON blobs that may contain tokens/DSIDs.
+		return ""
+	}
+	if trimmed[0] == '[' || trimmed[0] == '<' {
+		return ""
+	}
+	if len(trimmed) <= 256 {
+		s := sanitizeAppleErrorSnippet(string(trimmed))
+		lower := strings.ToLower(s)
+		// Avoid echoing bare generic status words that add no real upstream detail.
+		if s != "" && lower != "bad request" && lower != "forbidden" && lower != "unauthorized" && lower != "conflict" {
+			return s
+		}
+	}
+	return ""
 }
 
 func summarizeDelegateDocDetail(doc map[string]any) string {
@@ -1082,11 +1414,13 @@ func summarizeDelegateDocDetail(doc map[string]any) string {
 	}
 	addKV("status", delegateStatusString(doc["status"]))
 	addKV("err_id", delegateStatusString(doc["ErrorID"]))
-	addKV("reason", classifyDelegateReason(delegateStatusString(doc["description"])))
+	docText := firstNonEmptyDelegateText(doc, "description", "status-message", "error-message", "title", "message")
+	addKV("reason", classifyDelegateReason(docText))
 	if mme := familyObject(familyObject(doc["delegates"])["com.apple.mobileme"]); len(mme) > 0 {
 		addKV("mme_status", delegateStatusString(mme["status"]))
 		addKV("mme_err", delegateStatusString(mme["ErrorID"]))
-		addKV("mme_reason", classifyDelegateReason(delegateStatusString(mme["status-message"])))
+		mmeText := firstNonEmptyDelegateText(mme, "status-message", "error-message", "description", "title", "message")
+		addKV("mme_reason", classifyDelegateReason(mmeText))
 	}
 	joined := strings.Join(parts, "; ")
 	if len(joined) > 220 {
@@ -1107,23 +1441,34 @@ func summarizeDelegateBodyDetail(status int, body []byte) string {
 
 func delegateTokens(doc map[string]any) (DelegateTokens, error) {
 	detail := summarizeDelegateDocDetail(doc)
+	upMsg := extractDelegateDocMessage(doc)
+	makeErr := func(code string) error {
+		de := &DelegateError{Code: code, Detail: detail, UpstreamMessage: upMsg}
+		if de.UpstreamReason = DelegateUpstreamReason(de); de.UpstreamReason == "" && upMsg != "" {
+			de.UpstreamReason = classifyDelegateReason(upMsg)
+		}
+		return de
+	}
 	if !delegateAccepted(doc) {
 		if id := strings.ToUpper(delegateStatusString(doc["ErrorID"])); id != "" && validDelegateCode("DELEGATE_ERR_"+id) {
-			return DelegateTokens{}, &DelegateError{Code: "DELEGATE_ERR_" + id, Detail: detail}
+			return DelegateTokens{}, makeErr("DELEGATE_ERR_" + id)
 		}
 		if st := strings.ToUpper(delegateStatusString(doc["status"])); st != "" && st != "0" && len(st) <= 24 && validDelegateCode("DELEGATE_STATUS_"+st) {
-			return DelegateTokens{}, &DelegateError{Code: "DELEGATE_STATUS_" + st, Detail: detail}
+			return DelegateTokens{}, makeErr("DELEGATE_STATUS_" + st)
 		}
-		return DelegateTokens{}, &DelegateError{Code: "DELEGATE_ACCOUNT_REFUSED", Detail: detail}
+		return DelegateTokens{}, makeErr("DELEGATE_ACCOUNT_REFUSED")
 	}
 	mobileme := familyObject(familyObject(doc["delegates"])["com.apple.mobileme"])
 	if mobileme == nil || !delegateAccepted(mobileme) {
 		if mobileme != nil {
+			if id := strings.ToUpper(delegateStatusString(mobileme["ErrorID"])); id != "" && validDelegateCode("DELEGATE_MOBILEME_ERR_"+id) {
+				return DelegateTokens{}, makeErr("DELEGATE_MOBILEME_ERR_" + id)
+			}
 			if st := strings.ToUpper(delegateStatusString(mobileme["status"])); st != "" && st != "0" && len(st) <= 24 && validDelegateCode("DELEGATE_MOBILEME_STATUS_"+st) {
-				return DelegateTokens{}, &DelegateError{Code: "DELEGATE_MOBILEME_STATUS_" + st, Detail: detail}
+				return DelegateTokens{}, makeErr("DELEGATE_MOBILEME_STATUS_" + st)
 			}
 		}
-		return DelegateTokens{}, &DelegateError{Code: "DELEGATE_MOBILEME_REFUSED", Detail: detail}
+		return DelegateTokens{}, makeErr("DELEGATE_MOBILEME_REFUSED")
 	}
 	service := familyObject(mobileme["service-data"])
 	tokens := familyObject(service["tokens"])

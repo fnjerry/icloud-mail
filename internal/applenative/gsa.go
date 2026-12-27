@@ -96,13 +96,14 @@ func waitNativeRetry(ctx context.Context, delay time.Duration) error {
 }
 
 type GSAClient struct {
-	client              *http.Client
-	headers             func(context.Context) (map[string]string, error)
-	requestID           string
-	pushToken           string
-	country             string
-	partition           string
-	grandSlamRetryDelay func(attempt int) time.Duration
+	client                  *http.Client
+	headers                 func(context.Context) (map[string]string, error)
+	requestID               string
+	pushToken               string
+	country                 string
+	partition               string
+	AllowAutoPrivacyConsent bool
+	grandSlamRetryDelay     func(attempt int) time.Duration
 }
 
 type GSASession struct {
@@ -198,13 +199,6 @@ func (s *GSALogin) HeartbeatToken() string {
 		return ""
 	}
 	return s.Tokens[TokenHeartbeat]
-}
-
-func (s *GSALogin) CachedGSToken(key string) string {
-	if s == nil || len(s.cachedGSTokens) == 0 {
-		return ""
-	}
-	return s.cachedGSTokens[key]
 }
 
 func (s *GSALogin) CachedGSTokens() map[string]string {
@@ -599,12 +593,41 @@ func isGrandSlamRetryableStatus(status int) bool {
 	}
 }
 
+var allowedGSACPDHeaderNames = map[string]string{
+	"x-apple-i-md":                        "X-Apple-I-MD",
+	"x-apple-i-md-m":                      "X-Apple-I-MD-M",
+	"x-apple-i-md-rinfo":                  "X-Apple-I-MD-RINFO",
+	"x-apple-i-md-lu":                     "X-Apple-I-MD-LU",
+	"x-apple-i-md-data":                   "X-Apple-I-MD-Data",
+	"x-apple-i-srl-no":                    "X-Apple-I-SRL-NO",
+	"x-apple-i-client-time":               "X-Apple-I-Client-Time",
+	"x-apple-i-timezone":                  "X-Apple-I-TimeZone",
+	"x-apple-i-timezone-offset":           "X-Apple-I-TimeZone-Offset",
+	"x-apple-i-locale":                    "X-Apple-I-Locale",
+	"x-apple-locale":                      "X-Apple-Locale",
+	"x-apple-i-country":                   "X-Apple-I-Country",
+	"x-apple-requested-partition":         "X-Apple-Requested-Partition",
+	"x-apple-i-device-configuration-mode": "X-Apple-I-Device-Configuration-Mode",
+	"x-apple-i-deviceusermode":            "X-Apple-I-DeviceUserMode",
+	"x-mme-device-id":                     "X-Mme-Device-Id",
+	"x-mme-client-info":                   "X-Mme-Client-Info",
+}
+
+func canonicalGSACPDHeader(key string) (string, bool) {
+	canonical, ok := allowedGSACPDHeaderNames[strings.ToLower(strings.TrimSpace(key))]
+	return canonical, ok
+}
+
 func (c *GSAClient) grandSlam(ctx context.Context, fields map[string]any) (map[string]any, http.Header, error) {
 	op := familyString(fields["o"])
+	maxAttempts := 1
+	if strings.EqualFold(op, "init") {
+		maxAttempts = maxGrandSlamAttempts
+	}
 	lastStatus := 0
 	var lastHeaders http.Header
 	var lastErr error
-	for attempt := 0; attempt < maxGrandSlamAttempts; attempt++ {
+	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt != 0 {
 			delay := defaultGrandSlamRetryDelay(attempt)
 			if c.grandSlamRetryDelay != nil {
@@ -643,14 +666,15 @@ func (c *GSAClient) grandSlam(ctx context.Context, fields map[string]any) (map[s
 			cpd["at"], cpd["ckgen"], cpd["fcd"] = 0, true, true
 		}
 		for k, v := range h {
-			if strings.EqualFold(k, "User-Agent") {
+			canonical, allowed := canonicalGSACPDHeader(k)
+			if !allowed || strings.TrimSpace(v) == "" {
 				continue
 			}
-			if strings.EqualFold(k, "X-Mme-Client-Info") {
-				cpd[k] = clientInfo
+			if canonical == "X-Mme-Client-Info" {
+				cpd[canonical] = clientInfo
 				continue
 			}
-			cpd[k] = v
+			cpd[canonical] = v
 		}
 		if lookupFamilyHeader(h, "X-Apple-I-TimeZone-Offset") == "" {
 			if offset := routeTimezoneOffset(route, time.Now()); offset != "" {
@@ -671,14 +695,30 @@ func (c *GSAClient) grandSlam(ctx context.Context, fields map[string]any) (map[s
 		}
 		userAgent := gsaUserAgent(clientInfo, lookupFamilyHeader(h, "User-Agent"))
 		headers := map[string]string{
-			"Content-Type": "text/x-xml-plist", "Accept": "*/*", "User-Agent": userAgent,
+			"Content-Type":      "text/x-xml-plist",
+			"Accept":            "*/*",
+			"User-Agent":        userAgent,
 			"X-Mme-Client-Info": clientInfo,
+			"Accept-Language":   acceptLanguageHeader(lookupFamilyHeader(h, "Accept-Language"), defaultLang),
 		}
 		if c.pushToken != "" {
 			headers["X-Apple-AK-Context-Type"] = "icloud"
 			headers["X-Apple-Client-App-Name"] = "AppleIDSettings"
 			headers["X-Apple-I-Client-Bundle-Id"] = "com.apple.systempreferences.AppleIDSettings"
-			headers["Accept-Language"] = acceptLanguageHeader(lookupFamilyHeader(h, "Accept-Language"), defaultLang)
+		}
+		for _, name := range []string{
+			"X-Apple-I-MD",
+			"X-Apple-I-MD-M",
+			"X-Mme-Device-Id",
+			"X-Apple-I-MD-LU",
+			"X-Apple-I-MD-RINFO",
+		} {
+			if _, exists := headers[name]; exists {
+				continue
+			}
+			if value := strings.TrimSpace(lookupFamilyHeader(h, name)); value != "" {
+				headers[name] = value
+			}
 		}
 		status, responseHeaders, data, err := c.request(ctx, http.MethodPost, gsaPath, body, headers)
 		clear(body)
@@ -798,13 +838,15 @@ func gsaLoginStatus(doc map[string]any) (map[string]any, error) {
 // stay ErrUpstreamService but keep their numeric code on the error.
 func gsaErrorKind(ec int64) error {
 	switch ec {
-	case -20209, -20210, -20755: // locked / account security locked / inactive
+	case -20208, -20209, -20210, -20755: // locked / account restricted / security locked / inactive
 		return ErrAccountLocked
-	case -20283:
+	case -20283, -22420, -22422: // sign-in or password/auth method restricted
 		return ErrSignInRestricted
 	case -22421, -22410: // high-risk rejection / cannot complete action
 		return ErrRiskBlocked
-	case -22406, -20101, -20970: // bad credentials
+	case -28043: // Anisette MD / device attestation rejected (recoverable via device proof refresh)
+		return ErrDeviceIdentityRequired
+	case -22406, -20101, -20970, -29004: // bad credentials / authentication signature failure
 		return ErrInvalidCredentials
 	case -21669: // wrong verification code
 		return ErrVerificationCode
@@ -1101,13 +1143,16 @@ func (c *GSAClient) loginOnce(ctx context.Context, email string, password []byte
 	if err != nil {
 		return nil, nil, err
 	}
-	initial, initialHeaders, err := c.grandSlam(ctx, map[string]any{"o": "init", "u": email, "A2k": client.PublicA().Bytes(), "ps": []string{"s2k", "s2k_fo"}})
+	initial, initialHeaders, err := c.grandSlam(ctx, map[string]any{"o": "init", "u": email, "A2k": client.PublicABytes(), "ps": []string{"s2k", "s2k_fo"}})
 	if err != nil {
 		return nil, nil, err
 	}
 	initialStatus, err := gsaLoginStatus(initial)
 	if err != nil {
 		code := strconv.FormatInt(familyInt(initialStatus["ec"]), 10)
+		if errors.Is(err, ErrInvalidCredentials) {
+			return nil, nil, newGSAProtocolError("gsa_init", "", gsaPath, http.StatusOK, initialHeaders, code, "invalid_credentials", err)
+		}
 		if errors.Is(err, ErrGSALoginReview) {
 			return nil, nil, newGSAProtocolError("gsa_init", "", gsaPath, http.StatusOK, initialHeaders, code, "login_review", err)
 		}
@@ -1119,6 +1164,9 @@ func (c *GSAClient) loginOnce(ctx context.Context, email string, password []byte
 		}
 		if errors.Is(err, ErrRiskBlocked) {
 			return nil, nil, newGSAProtocolError("gsa_init", "", gsaPath, http.StatusOK, initialHeaders, code, "risk_blocked", err)
+		}
+		if errors.Is(err, ErrDeviceIdentityRequired) {
+			return nil, nil, newGSAProtocolError("gsa_init", "", gsaPath, http.StatusOK, initialHeaders, code, "device_attestation_failed", err)
 		}
 		if errors.Is(err, ErrUpstreamService) {
 			return nil, nil, newGSAProtocolError("gsa_init", "", gsaPath, http.StatusOK, initialHeaders, code, "plist_status_error", err)
@@ -1155,6 +1203,9 @@ func (c *GSAClient) loginOnce(ctx context.Context, email string, password []byte
 	status, err := gsaLoginStatus(done)
 	if err != nil {
 		code := strconv.FormatInt(familyInt(status["ec"]), 10)
+		if errors.Is(err, ErrInvalidCredentials) {
+			return nil, nil, newGSAProtocolError("gsa_complete", "", gsaPath, http.StatusOK, headers, code, "invalid_credentials", err)
+		}
 		if errors.Is(err, ErrGSALoginReview) {
 			return nil, nil, newGSAProtocolError("gsa_complete", "", gsaPath, http.StatusOK, headers, code, "login_review", err)
 		}
@@ -1166,6 +1217,9 @@ func (c *GSAClient) loginOnce(ctx context.Context, email string, password []byte
 		}
 		if errors.Is(err, ErrRiskBlocked) {
 			return nil, nil, newGSAProtocolError("gsa_complete", "", gsaPath, http.StatusOK, headers, code, "risk_blocked", err)
+		}
+		if errors.Is(err, ErrDeviceIdentityRequired) {
+			return nil, nil, newGSAProtocolError("gsa_complete", "", gsaPath, http.StatusOK, headers, code, "device_attestation_failed", err)
 		}
 		if errors.Is(err, ErrUpstreamService) {
 			return nil, nil, newGSAProtocolError("gsa_complete", "", gsaPath, http.StatusOK, headers, code, "plist_status_error", err)
@@ -1312,6 +1366,9 @@ func (c *GSAClient) fetchTokens(ctx context.Context, state *GSALogin, services .
 			if errors.Is(err, ErrRiskBlocked) {
 				return newGSAProtocolError("gsa_apptokens", service, gsaPath, http.StatusOK, respHeaders, code, "risk_blocked", err)
 			}
+			if errors.Is(err, ErrDeviceIdentityRequired) {
+				return newGSAProtocolError("gsa_apptokens", service, gsaPath, http.StatusOK, respHeaders, code, "device_attestation_failed", err)
+			}
 			var statusErr *GSAStatusError
 			if errors.As(err, &statusErr) && statusErr.Code == -22411 {
 				// In the apptokens scope -22411 means the main session
@@ -1327,8 +1384,14 @@ func (c *GSAClient) fetchTokens(ctx context.Context, state *GSALogin, services .
 		if len(box) < 35 || string(box[:3]) != "XYZ" {
 			return newGSAProtocolError("gsa_apptokens", service, gsaPath, http.StatusOK, respHeaders, "", "apptoken_box_invalid", ErrUpstreamService)
 		}
-		block, _ := aes.NewCipher(state.key)
-		gcm, _ := cipher.NewGCMWithNonceSize(block, 16)
+		block, err := aes.NewCipher(state.key)
+		if err != nil {
+			return newGSAProtocolError("gsa_apptokens", service, gsaPath, http.StatusOK, respHeaders, "", "apptoken_cipher_failed", ErrUpstreamService)
+		}
+		gcm, err := cipher.NewGCMWithNonceSize(block, 16)
+		if err != nil {
+			return newGSAProtocolError("gsa_apptokens", service, gsaPath, http.StatusOK, respHeaders, "", "apptoken_gcm_init_failed", ErrUpstreamService)
+		}
 		plain, err := gcm.Open(nil, box[3:19], box[19:], box[:3])
 		if err != nil {
 			return newGSAProtocolError("gsa_apptokens", service, gsaPath, http.StatusOK, respHeaders, "", "apptoken_gcm_failed", ErrUpstreamService)

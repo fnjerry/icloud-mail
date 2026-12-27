@@ -2,17 +2,21 @@
 package autologincode
 
 import (
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"icloud-api/internal/netproxy"
@@ -25,7 +29,10 @@ var (
 	ErrInvalidURL      = errors.New("AUTO_LOGIN_CODE_INVALID_URL")
 )
 
-const maxResponseBytes = 64 << 10
+const (
+	maxResponseBytes          = 64 << 10
+	defaultProxyTransportPool = 64
+)
 
 type Result struct {
 	Code        string
@@ -33,15 +40,62 @@ type Result struct {
 	Fingerprint string
 }
 
+type proxyTransportEntry struct {
+	key       string
+	transport *http.Transport
+	client    *http.Client
+}
+
 type Client struct {
-	httpClient *http.Client
+	httpClient     *http.Client
+	proxyPoolMu    sync.Mutex
+	proxyPoolLimit int
+	proxyPool      map[string]*list.Element
+	proxyLRU       *list.List
 }
 
 type proxyContextKey struct{}
+type allowInsecureHTTPKey struct{}
 
 // WithProxy routes a code-provider fetch through the account's proxy chain.
 func WithProxy(ctx context.Context, config netproxy.Config) context.Context {
 	return context.WithValue(ctx, proxyContextKey{}, config)
+}
+
+// WithAllowInsecureHTTP explicitly permits plain HTTP code-provider URLs for
+// local development or opt-in compatibility without weakening HTTPS defaults.
+func WithAllowInsecureHTTP(ctx context.Context) context.Context {
+	return context.WithValue(ctx, allowInsecureHTTPKey{}, true)
+}
+
+func allowInsecureHTTPByEnv() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ICLOUD_API_AUTOLOGIN_ALLOW_INSECURE_HTTP"))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func allowInsecureHTTP(ctx context.Context) bool {
+	if ctx != nil {
+		if allowed, ok := ctx.Value(allowInsecureHTTPKey{}).(bool); ok && allowed {
+			return true
+		}
+	}
+	return allowInsecureHTTPByEnv()
+}
+
+func isLoopbackOrLocalHost(host string) bool {
+	lower := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if lower == "localhost" || strings.HasSuffix(lower, ".localhost") || strings.HasSuffix(lower, ".local") || strings.HasSuffix(lower, ".internal") {
+		return true
+	}
+	if ip, err := netip.ParseAddr(lower); err == nil {
+		ip = ip.Unmap()
+		return ip.IsLoopback()
+	}
+	return false
 }
 
 func NewClient() *Client {
@@ -53,22 +107,135 @@ func NewClient() *Client {
 		MaxResponseHeaderBytes: 16 << 10,
 		DisableKeepAlives:      true,
 	}
-	return &Client{httpClient: &http.Client{
-		Transport:     transport,
-		Timeout:       10 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}}
+	return &Client{
+		httpClient: &http.Client{
+			Transport:     transport,
+			Timeout:       10 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+		proxyPoolLimit: defaultProxyTransportPool,
+		proxyPool:      make(map[string]*list.Element),
+		proxyLRU:       list.New(),
+	}
+}
+
+func proxyTransportKey(proxy netproxy.Config) string {
+	return strings.TrimSpace(proxy.Endpoint) + "\x00" + strings.TrimSpace(proxy.Upstream)
+}
+
+func (c *Client) proxyHTTPClient(proxy netproxy.Config) *http.Client {
+	key := proxyTransportKey(proxy)
+	var evicted []*http.Transport
+
+	c.proxyPoolMu.Lock()
+	if c.proxyPool == nil {
+		c.proxyPool = make(map[string]*list.Element)
+	}
+	if c.proxyLRU == nil {
+		c.proxyLRU = list.New()
+	}
+	limit := c.proxyPoolLimit
+	if limit <= 0 {
+		limit = defaultProxyTransportPool
+	}
+	if elem, ok := c.proxyPool[key]; ok {
+		c.proxyLRU.MoveToFront(elem)
+		client := elem.Value.(*proxyTransportEntry).client
+		c.proxyPoolMu.Unlock()
+		return client
+	}
+	proxyCopy := proxy
+	transport := &http.Transport{
+		Proxy: nil,
+		DialContext: func(dialCtx context.Context, network, address string) (net.Conn, error) {
+			return dialThroughProxy(dialCtx, network, address, proxyCopy)
+		},
+		TLSHandshakeTimeout:    5 * time.Second,
+		ResponseHeaderTimeout:  8 * time.Second,
+		MaxResponseHeaderBytes: 16 << 10,
+		MaxIdleConns:           16,
+		MaxIdleConnsPerHost:    4,
+		IdleConnTimeout:        60 * time.Second,
+		DisableKeepAlives:      false,
+	}
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	entry := &proxyTransportEntry{key: key, transport: transport, client: client}
+	elem := c.proxyLRU.PushFront(entry)
+	c.proxyPool[key] = elem
+	for c.proxyLRU.Len() > limit {
+		back := c.proxyLRU.Back()
+		if back == nil {
+			break
+		}
+		c.proxyLRU.Remove(back)
+		old := back.Value.(*proxyTransportEntry)
+		delete(c.proxyPool, old.key)
+		if old.transport != nil {
+			evicted = append(evicted, old.transport)
+		}
+	}
+	c.proxyPoolMu.Unlock()
+
+	for _, tr := range evicted {
+		tr.CloseIdleConnections()
+	}
+	return client
+}
+
+// Close closes idle connections across all pooled proxy transports and the default client.
+func (c *Client) Close() {
+	if c == nil {
+		return
+	}
+	var transports []*http.Transport
+	c.proxyPoolMu.Lock()
+	for _, elem := range c.proxyPool {
+		if entry, ok := elem.Value.(*proxyTransportEntry); ok && entry.transport != nil {
+			transports = append(transports, entry.transport)
+		}
+	}
+	c.proxyPool = make(map[string]*list.Element)
+	c.proxyLRU = list.New()
+	c.proxyPoolMu.Unlock()
+
+	for _, tr := range transports {
+		tr.CloseIdleConnections()
+	}
+	if c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
 }
 
 // ValidateURL validates syntax without contacting the provider or resolving DNS.
+// Plain HTTP is rejected by default unless explicitly opted in via
+// ICLOUD_API_AUTOLOGIN_ALLOW_INSECURE_HTTP=true (or local loopback development).
 // DNS destinations are checked again at the actual connection boundary.
 func ValidateURL(raw string) error {
+	return validateURL(raw, allowInsecureHTTPByEnv())
+}
+
+func validateURL(raw string, allowHTTP bool) error {
 	u, err := url.Parse(raw)
-	if err != nil || u == nil || (u.Scheme != "http" && u.Scheme != "https") || u.Opaque != "" || u.User != nil || u.Fragment != "" || u.Host == "" || strings.TrimSpace(raw) != raw {
+	if err != nil || u == nil || u.Opaque != "" || u.User != nil || u.Fragment != "" || u.Host == "" || strings.TrimSpace(raw) != raw {
 		return ErrInvalidURL
 	}
 	host := u.Hostname()
 	if host == "" || strings.ContainsAny(host, "%\\\t\r\n ") || strings.HasSuffix(u.Host, ":") {
+		return ErrInvalidURL
+	}
+	switch u.Scheme {
+	case "https":
+	case "http":
+		if !allowHTTP {
+			return fmt.Errorf("%w: plain HTTP code URL is disabled by default; use HTTPS or set ICLOUD_API_AUTOLOGIN_ALLOW_INSECURE_HTTP=true", ErrInvalidURL)
+		}
+	default:
 		return ErrInvalidURL
 	}
 	if port := u.Port(); port != "" {
@@ -78,15 +245,22 @@ func ValidateURL(raw string) error {
 		}
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap()
 		if !isPublicIP(ip) {
-			return ErrInvalidURL
+			if !(allowHTTP && ip.IsLoopback()) {
+				return ErrInvalidURL
+			}
 		}
 		return nil
 	}
 	if strings.ContainsAny(host, ":[]") || len(host) > 253 {
 		return ErrInvalidURL
 	}
-	for _, label := range strings.Split(strings.TrimSuffix(host, "."), ".") {
+	trimmedHost := strings.TrimSuffix(host, ".")
+	if !allowHTTP && (isLoopbackOrLocalHost(trimmedHost) || !strings.Contains(trimmedHost, ".")) {
+		return ErrInvalidURL
+	}
+	for _, label := range strings.Split(trimmedHost, ".") {
 		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return ErrInvalidURL
 		}
@@ -140,6 +314,7 @@ func dialPublic(ctx context.Context, network, address string, lookup func(contex
 	if err != nil {
 		return nil, ErrInvalidURL
 	}
+	allowLoopback := allowInsecureHTTP(ctx)
 	ips, err := lookup(ctx, "ip", host)
 	if err != nil || len(ips) == 0 {
 		return nil, ErrUnavailable
@@ -149,7 +324,7 @@ func dialPublic(ctx context.Context, network, address string, lookup func(contex
 		// LookupNetIP wraps net.IP and can represent an ordinary A record as
 		// IPv4-mapped IPv6. Classify and pin its canonical IPv4 destination.
 		ips[index] = ip.Unmap()
-		if !isPublicIP(ips[index]) {
+		if !isPublicIP(ips[index]) && !(allowLoopback && ips[index].IsLoopback()) {
 			return nil, ErrInvalidURL
 		}
 	}
@@ -177,14 +352,18 @@ func dialThroughProxy(ctx context.Context, network, address string, proxy netpro
 		}
 		return proxy.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
 	}
+	if isLoopbackOrLocalHost(host) || !strings.Contains(strings.TrimSuffix(host, "."), ".") {
+		return nil, ErrInvalidURL
+	}
 	// Forward validated public hostnames directly to the remote proxy (CONNECT /
 	// SOCKS5 ATYP=0x03) so the host never leaks code-provider DNS queries locally.
 	return proxy.DialContext(ctx, network, net.JoinHostPort(host, port))
 }
 
 func (c *Client) Fetch(ctx context.Context, rawURL string) (Result, error) {
-	if ValidateURL(rawURL) != nil {
-		return Result{}, ErrInvalidURL
+	allowHTTP := allowInsecureHTTP(ctx)
+	if err := validateURL(rawURL, allowHTTP); err != nil {
+		return Result{}, err
 	}
 	if c == nil || c.httpClient == nil {
 		return Result{}, ErrUnavailable
@@ -201,24 +380,7 @@ func (c *Client) Fetch(ctx context.Context, rawURL string) (Result, error) {
 		if err := proxy.Validate(); err != nil {
 			return Result{}, ErrUnavailable
 		}
-		transport := &http.Transport{
-			Proxy: nil,
-			DialContext: func(dialCtx context.Context, network, address string) (net.Conn, error) {
-				return dialThroughProxy(dialCtx, network, address, proxy)
-			},
-			TLSHandshakeTimeout:    5 * time.Second,
-			ResponseHeaderTimeout:  8 * time.Second,
-			MaxResponseHeaderBytes: 16 << 10,
-			DisableKeepAlives:      true,
-		}
-		defer transport.CloseIdleConnections()
-		client = &http.Client{
-			Transport: transport,
-			Timeout:   10 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
+		client = c.proxyHTTPClient(proxy)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -228,6 +390,14 @@ func (c *Client) Fetch(ctx context.Context, rawURL string) (Result, error) {
 		return Result{}, ErrUnavailable
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		if loc := strings.TrimSpace(resp.Header.Get("Location")); loc != "" {
+			if target, parseErr := req.URL.Parse(loc); parseErr == nil && target.Scheme == "http" && req.URL.Scheme == "https" {
+				return Result{}, fmt.Errorf("%w: refused HTTPS to HTTP redirect downgrade", ErrInvalidURL)
+			}
+		}
+		return Result{}, ErrUnavailable
+	}
 	if resp.StatusCode == http.StatusNoContent {
 		return Result{}, ErrNoCode
 	}

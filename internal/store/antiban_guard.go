@@ -121,9 +121,8 @@ func (s *Store) UpsertAccountRiskState(ctx context.Context, state domain.Account
 			egress_fingerprint = excluded.egress_fingerprint,
 			region = excluded.region,
 			risk_score = excluded.risk_score,
-			frozen_until = CASE WHEN excluded.frozen_until IS NOT NULL
-				AND account_risk_states.frozen_until > excluded.updated_at
-				AND account_risk_states.state <> 'healthy'
+			frozen_until = CASE WHEN excluded.frozen_until IS NULL THEN NULL
+				WHEN account_risk_states.frozen_until IS NOT NULL AND account_risk_states.frozen_until > excluded.frozen_until
 				THEN account_risk_states.frozen_until ELSE excluded.frozen_until END,
 			auto_disabled = excluded.auto_disabled,
 			updated_at = excluded.updated_at
@@ -176,6 +175,7 @@ func (s *Store) UnfreezeAccountAndResume(ctx context.Context, accountID int64) e
 		deviceFirstMillis(now), deviceFirstMillis(now), accountID, deviceFirstMillis(now)); err != nil {
 		return err
 	}
+	rescheduled := false
 	parkedAt := AccountRiskResumeAt(state)
 	if parkedAt.After(now) {
 		var planJSON string
@@ -204,10 +204,17 @@ func (s *Store) UnfreezeAccountAndResume(ctx context.Context, accountID int64) e
 					raw, timestamp(now), timestamp(now), accountID, timestamp(parkedAt)); err != nil {
 					return err
 				}
+				rescheduled = true
 			}
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if rescheduled {
+		s.NotifyAliasCreationSchedules()
+	}
+	return nil
 }
 
 func (s *Store) ClearAccountRiskState(ctx context.Context, accountID int64) error {
@@ -217,6 +224,25 @@ func (s *Store) ClearAccountRiskState(ctx context.Context, accountID int64) erro
 		WHERE account_id = ?`,
 		domain.RiskStateHealthy, s.now().UTC(), accountID)
 	return err
+}
+
+// ClearUnsupportedDeviceRiskStates clears historical 72h freezes caused solely by
+// DELEGATE_HTTP_409_ICLOUD_UNSUPPORTED_DEVICE without touching genuine lock/risk freezes.
+func (s *Store) ClearUnsupportedDeviceRiskStates(ctx context.Context) (int64, error) {
+	now := s.now().UTC()
+	res, err := s.execContext(ctx, `UPDATE account_risk_states
+		SET state = ?, reason_code = '', reason_detail = '', egress_fingerprint = '', region = '',
+			risk_score = 0, frozen_until = NULL, auto_disabled = FALSE, updated_at = ?
+		WHERE state = ?`,
+		domain.RiskStateHealthy, now, domain.RiskStateFrozenUnsupportedDevice)
+	if err != nil {
+		return 0, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	return affected, nil
 }
 
 func (s *Store) ListFrozenAccountRiskStates(ctx context.Context, now time.Time) ([]domain.AccountRiskState, error) {

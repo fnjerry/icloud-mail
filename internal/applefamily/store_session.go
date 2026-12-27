@@ -3,6 +3,7 @@ package applefamily
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -38,8 +39,7 @@ type StoreChallenge struct {
 }
 
 type storeChallenge struct {
-	users                    int
-	retired                  bool
+	challengeLifecycle
 	id                       string
 	account                  domain.Account
 	adminID                  int64
@@ -47,9 +47,6 @@ type storeChallenge struct {
 	passwordBox              string
 	client                   *applenative.StoreClient
 	expires                  time.Time
-	lifetime                 context.Context
-	cancel                   context.CancelFunc
-	stopExpiry               func() bool
 	savedCredentialsRevision int64
 	expectedCiphertext       string
 	deviceSource             *authDeviceSource
@@ -57,8 +54,16 @@ type storeChallenge struct {
 	authAttempts             int
 	invalidCodes             int
 	gsaVerified              bool
+	storeRetryAllowed        bool
 	verifiedMethod           string
 	verifiedPhoneID          int
+}
+
+func (ch *storeChallenge) resetGSAVerification() {
+	ch.gsaVerified = false
+	ch.storeRetryAllowed = false
+	ch.verifiedMethod = ""
+	ch.verifiedPhoneID = 0
 }
 
 type storeExpectedContextKey struct{}
@@ -77,23 +82,16 @@ func (ch *storeChallenge) dispose() {
 	if ch.verification != nil {
 		ch.verification.dispose()
 	}
+	ch.disposed.Store(true)
 }
 
 func (s *Service) removeStoreChallenge(accountID int64, id string) {
 	s.challengeMu.Lock()
-	ch := s.storeChallenges[accountID]
-	if ch != nil && (id == "" || ch.id == id) {
-		delete(s.storeChallenges, accountID)
-		ch.retired = true
-		if ch.cancel != nil {
-			ch.cancel()
-		}
-	} else {
-		ch = nil
-	}
-	dispose := ch != nil && ch.users == 0
+	ch, removed, dispose := s.storeChallenges.retireLocked(accountID, func(ch *storeChallenge) bool {
+		return id == "" || ch.id == id
+	})
 	s.challengeMu.Unlock()
-	if ch != nil {
+	if removed {
 		s.expireRemovedChallenge(accountID, ch.adminID, ch.id, "store_login")
 	}
 	if dispose {
@@ -104,18 +102,14 @@ func (s *Service) removeStoreChallenge(accountID int64, id string) {
 func (s *Service) borrowStoreChallenge(accountID, adminID int64, id string) (*storeChallenge, error) {
 	s.challengeMu.Lock()
 	defer s.challengeMu.Unlock()
-	ch := s.storeChallenges[accountID]
-	if ch == nil || ch.retired || ch.adminID != adminID || ch.id != id {
-		return nil, ErrChallengeExpired
-	}
-	ch.users++
-	return ch, nil
+	return s.storeChallenges.borrowLocked(accountID, func(ch *storeChallenge) bool {
+		return ch.adminID == adminID && ch.id == id
+	})
 }
 
 func (s *Service) releaseStoreChallenge(ch *storeChallenge) {
 	s.challengeMu.Lock()
-	ch.users--
-	dispose := ch.retired && ch.users == 0
+	dispose := s.storeChallenges.releaseLocked(ch)
 	s.challengeMu.Unlock()
 	if dispose {
 		ch.dispose()
@@ -125,41 +119,32 @@ func (s *Service) releaseStoreChallenge(ch *storeChallenge) {
 func (s *Service) detachStoreChallenge(ch *storeChallenge) bool {
 	s.challengeMu.Lock()
 	defer s.challengeMu.Unlock()
-	if s.storeChallenges[ch.account.ID] != ch || ch.retired {
-		return false
-	}
-	delete(s.storeChallenges, ch.account.ID)
-	ch.retired = true
-	if ch.stopExpiry != nil {
-		ch.stopExpiry()
-	}
-	return true
+	return s.storeChallenges.detachLocked(ch.account.ID, ch)
 }
 
 func (s *Service) keepStoreChallenge(ch *storeChallenge) error {
+	accountID, challengeID := ch.account.ID, ch.id
 	s.challengeMu.Lock()
-	defer s.challengeMu.Unlock()
 	if s.closed {
+		s.challengeMu.Unlock()
 		return ErrAccountUnavailable
 	}
-	if s.storeChallenges[ch.account.ID] == nil && !s.challengeCapacityLocked() {
-		return ErrNativeAuthBusy
-	}
-	ch.lifetime, ch.cancel = context.WithTimeout(context.Background(), ch.expires.Sub(s.now()))
-	ch.stopExpiry = context.AfterFunc(ch.lifetime, func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = s.withAccountLock(ctx, ch.account.ID, func() error {
-			s.removeStoreChallenge(ch.account.ID, ch.id)
-			return nil
-		})
+	replaced, shouldDispose, err := s.storeChallenges.keepLocked(accountID, ch, ch.expires.Sub(s.now()), false, s.challengeCapacityLocked, func() {
+		s.removeStoreChallenge(accountID, challengeID)
 	})
-	s.storeChallenges[ch.account.ID] = ch
-	return nil
+	s.challengeMu.Unlock()
+	if shouldDispose && replaced != nil {
+		replaced.dispose()
+	}
+	return err
+}
+
+var newStoreClientFn = func(s *Service, ctx context.Context, account domain.Account) (*applenative.StoreClient, error) {
+	return s.newObservedStoreClient(ctx, account)
 }
 
 func (s *Service) newStoreClient(ctx context.Context, account domain.Account) (*applenative.StoreClient, error) {
-	return s.newObservedStoreClient(ctx, account)
+	return newStoreClientFn(s, ctx, account)
 }
 
 // Authentication reads existing device material without provisioning or taking
@@ -239,7 +224,7 @@ func (s *Service) checkStoreCredentials(ctx context.Context, ch *storeChallenge)
 	if err != nil {
 		return err
 	}
-	if (config.Enabled == false && ctx.Value(storeAutoContextKey{}) != ch.account.ID) || config.Revision != ch.savedCredentialsRevision {
+	if !config.Enabled || !ch.account.Enabled || config.Revision != ch.savedCredentialsRevision {
 		return ErrChallengeExpired
 	}
 	return nil
@@ -290,6 +275,31 @@ func (s *Service) StartStoreSessionWithOptions(ctx context.Context, accountID, a
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if !storeAutoLocalCodeShouldFallback(submitErr, ctx) {
+			var upstream *applenative.StoreUpstreamError
+			if errors.As(submitErr, &upstream) && upstream != nil {
+				slog.WarnContext(ctx, "STORE_AUTO_LOCAL_CODE_UPSTREAM_FAILED",
+					"account_id", accountID,
+					"challenge_id", challenge.ID,
+					"stage", upstream.Stage,
+					"upstream_status", upstream.HTTPStatus,
+					"originating_system", upstream.OriginatingSystem,
+					"route_summary", upstream.RouteSummary,
+					"failure_type", upstream.FailureType,
+					"message_kind", upstream.MessageKind,
+					"error", submitErr.Error(),
+				)
+			} else {
+				slog.WarnContext(ctx, "STORE_AUTO_LOCAL_CODE_FAILED",
+					"account_id", accountID,
+					"challenge_id", challenge.ID,
+					"error", submitErr.Error(),
+				)
+			}
+			s.removeStoreChallenge(accountID, challenge.ID)
+			challenge = nil
+			return submitErr
+		}
 		var upstream *applenative.StoreUpstreamError
 		if errors.As(submitErr, &upstream) && upstream != nil {
 			slog.WarnContext(ctx, "STORE_AUTO_LOCAL_CODE_FALLBACK",
@@ -310,7 +320,8 @@ func (s *Service) StartStoreSessionWithOptions(ctx context.Context, accountID, a
 				"error", submitErr.Error(),
 			)
 		}
-		// Code-provider failures keep the published challenge available for manual input.
+		// Verification code rejections or local code-provider failures keep the published
+		// challenge available for manual input or SMS fallback.
 		challengeExists := false
 		liveErr := s.withAccountLock(ctx, accountID, func() error {
 			s.challengeMu.Lock()
@@ -336,11 +347,47 @@ func (s *Service) StartStoreSessionWithOptions(ctx context.Context, accountID, a
 	return session, challenge, err
 }
 
+// storeAutoLocalCodeShouldFallback decides whether an automatic local-device 2FA failure
+// may safely fall back to the manual 2FA dialog (and optional SMS switch).
+// Store upstream rejections (such as edge HTTP 204 or non-code upstream errors) must NOT
+// be swallowed so callers receive structured diagnostics instead of a misleading fallback.
+func storeAutoLocalCodeShouldFallback(err error, parentCtx context.Context) bool {
+	if err == nil || (parentCtx != nil && parentCtx.Err() != nil) {
+		return false
+	}
+	// Check explicit Apple code/2FA rejections first because StoreClient wraps them in
+	// StoreAuthenticationError / StoreUpstreamError as well.
+	if errors.Is(err, applenative.ErrVerificationCode) || errors.Is(err, applenative.ErrStoreTwoFactor) {
+		return true
+	}
+	if storeVerificationSourceError(err) {
+		return false
+	}
+	if errors.Is(err, applenative.ErrStoreRejected) ||
+		errors.Is(err, applenative.ErrUpstreamService) ||
+		errors.Is(err, applenative.ErrRateLimited) ||
+		errors.Is(err, applenative.ErrInvalidCredentials) ||
+		errors.Is(err, applenative.ErrAccountRepairRequired) ||
+		errors.Is(err, applenative.ErrStoreExpired) {
+		return false
+	}
+	var upstream *applenative.StoreUpstreamError
+	if errors.As(err, &upstream) && upstream != nil {
+		return false
+	}
+	var authErr *applenative.StoreAuthenticationError
+	if errors.As(err, &authErr) && authErr != nil {
+		return false
+	}
+	return true
+}
+
 func (s *Service) startStoreSession(ctx context.Context, accountID, adminID int64, password []byte, options StoreLoginOptions) (StoreSession, *StoreChallenge, error) {
-	if err := s.enterLifecycle(ctx); err != nil {
+	ctx, releaseLifecycle, err := s.enterLifecycleContext(ctx)
+	if err != nil {
 		return StoreSession{}, nil, err
 	}
-	defer s.lifecycle.RUnlock()
+	defer releaseLifecycle()
 	prior, priorErr := s.repo.GetAppleStoreSession(ctx, accountID)
 	if priorErr != nil && !readinessMissing(priorErr) {
 		return StoreSession{}, nil, priorErr
@@ -349,7 +396,7 @@ func (s *Service) startStoreSession(ctx context.Context, accountID, adminID int6
 	ctx = context.WithValue(ctx, storeExpectedContextKey{}, &expected)
 	var session StoreSession
 	var pending *StoreChallenge
-	err := func() error {
+	err = func() error {
 		account, err := s.repo.GetAccount(ctx, accountID)
 		if err != nil {
 			return err
@@ -370,7 +417,7 @@ func (s *Service) startStoreSession(ctx context.Context, accountID, adminID int6
 				}
 				return err
 			}
-			if (config.Enabled == false && ctx.Value(storeAutoContextKey{}) != accountID) || config.Revision < 1 {
+			if !config.Enabled || !account.Enabled || config.Revision < 1 {
 				return ErrStoreCredentialsRequired
 			}
 			credentials, err := s.cipher.DecryptAccountAutoLoginV2(account.ID, accountAppleLoginID(account), config.CredentialsCiphertext)
@@ -487,7 +534,7 @@ func (s *Service) VerifyStoreSessionWithMethod(ctx context.Context, accountID, a
 	var session StoreSession
 	err := s.WithCodePermit(ctx, accountID, func(ctx context.Context) error {
 		var err error
-		session, err = s.verifyStoreSessionWithMethod(ctx, accountID, adminID, id, code, method, phoneID)
+		session, err = s.verifyStoreSessionWithMethod(ctx, accountID, adminID, id, code, method, phoneID, false)
 		if err == nil {
 			err = s.consumePublishedChallenge(ctx, accountID, id)
 		}
@@ -496,7 +543,8 @@ func (s *Service) VerifyStoreSessionWithMethod(ctx context.Context, accountID, a
 	return session, err
 }
 
-func (s *Service) verifyStoreSessionWithMethod(ctx context.Context, accountID, adminID int64, id string, code []byte, methodOverride *string, phoneOverride *int) (StoreSession, error) {
+func (s *Service) verifyStoreSessionWithMethod(ctx context.Context, accountID, adminID int64, id string, code []byte, methodOverride *string, phoneOverride *int, preReservedOpt ...bool) (StoreSession, error) {
+	preReserved := len(preReservedOpt) > 0 && preReservedOpt[0]
 	if err := s.enterLifecycle(ctx); err != nil {
 		return StoreSession{}, err
 	}
@@ -517,6 +565,10 @@ func (s *Service) verifyStoreSessionWithMethod(ctx context.Context, accountID, a
 		}
 		ctx = context.WithValue(ctx, storeExpectedContextKey{}, &ch.expectedCiphertext)
 		if ch.lifetime.Err() != nil || !s.now().Before(ch.expires) {
+			s.removeStoreChallenge(accountID, id)
+			return ErrChallengeExpired
+		}
+		if ch.invalidCodes >= maxInvalidCodes {
 			s.removeStoreChallenge(accountID, id)
 			return ErrChallengeExpired
 		}
@@ -549,27 +601,107 @@ func (s *Service) verifyStoreSessionWithMethod(ctx context.Context, accountID, a
 			s.removeStoreChallenge(accountID, id)
 			return ErrChallengeExpired
 		}
-		if err := s.RecordSubmittedCode(op, accountID, string(code)); err != nil {
-			return err
+		needGSAVerify := ch.verification != nil && ((!ch.gsaVerified && ch.verification.client != nil) || (ch.gsaVerified && ch.storeRetryAllowed))
+		needGSARebuild := needGSAVerify && (ch.verification.client == nil || ch.verification.state == nil || ch.verification.state.Continuation == "")
+		if needGSARebuild {
+			if now := s.now(); !ch.verification.requestAfter.IsZero() && now.Before(ch.verification.requestAfter) {
+				return &applenative.RetryError{
+					Kind:  applenative.ErrCodeCooldown,
+					After: ch.verification.requestAfter.Sub(now),
+				}
+			}
+		}
+		if preReserved {
+			if err := s.RecordSubmittedCode(op, accountID, string(code)); err != nil {
+				return err
+			}
+		} else {
+			used, err := s.ReserveSubmittedCode(op, accountID, string(code))
+			if err != nil {
+				return err
+			}
+			if used {
+				return applenative.ErrVerificationCode
+			}
 		}
 		if err := s.checkStoreChallengeSource(op, ch); err != nil {
 			s.removeStoreChallenge(accountID, id)
 			return err
 		}
-		if ch.verification != nil && ch.verification.client != nil && !ch.gsaVerified {
-			if err := ch.verification.client.VerifyCode(op, ch.verification.state, method, phoneID, string(code)); err != nil {
-				if errors.Is(err, applenative.ErrVerificationCode) {
-					ch.invalidCodes++
-					if ch.invalidCodes >= maxInvalidCodes {
+		if needGSAVerify {
+			if needGSARebuild {
+				ch.verification.closeGSA()
+				discovery, err := s.ensureStoreVerificationGSA(op, ch)
+				if err != nil {
+					logGSAAuthFailure(op, "apple_store_verify_gsa_rebuild", accountID, err)
+					if ch.lifetime.Err() != nil || storeVerificationSourceError(err) {
 						s.removeStoreChallenge(accountID, id)
 					}
-				} else if ch.lifetime.Err() != nil || storeVerificationSourceError(err) {
-					s.removeStoreChallenge(accountID, id)
+					return err
 				}
-				return err
+				if ch.lifetime.Err() != nil || !s.now().Before(ch.expires) {
+					s.removeStoreChallenge(accountID, id)
+					return ErrChallengeExpired
+				}
+				if err := s.checkStoreChallengeSource(op, ch); err != nil {
+					s.removeStoreChallenge(accountID, id)
+					return err
+				}
+				ch.resetGSAVerification()
+				hasLiveGSA := ch.verification.client != nil && ch.verification.state != nil && ch.verification.state.Continuation != ""
+				if !hasLiveGSA {
+					if discovery.AutoSent {
+						ch.verification.requestAfter = s.now().Add(codeCooldown)
+					}
+					if ch.verification.noTrustedDevices {
+						ch.verification.method, ch.verification.phoneID = "", 0
+						ch.verification.autoSentPendingPhone = false
+						s.removeStoreChallenge(accountID, id)
+						return ErrVerificationMethod
+					}
+					ch.verification.method, ch.verification.phoneID = applenative.MethodTrustedDevice, 0
+					ch.verification.autoSentPendingPhone = false
+					if err := s.UpdateChallengeVerification(op, id, adminID, ch.storeVerificationMetadata()); err != nil {
+						return err
+					}
+					if method != applenative.MethodTrustedDevice || phoneID != 0 {
+						return ErrVerificationMethod
+					}
+				} else if discovery.AutoSent {
+					s.recordStoreAutoSent(ch, discovery)
+					metadata := ch.storeVerificationMetadata()
+					if err := s.UpdateChallengeVerification(op, id, adminID, metadata); err != nil {
+						return err
+					}
+					return &applenative.RetryError{
+						Kind:  applenative.ErrCodeCooldown,
+						After: codeCooldown,
+					}
+				}
 			}
-			ch.gsaVerified = true
-			ch.verifiedMethod, ch.verifiedPhoneID = method, phoneID
+			// 若重建后 GSA 已信任本次登录（client/state/Continuation 为空），则跳过 GSA VerifyCode，
+			// 保留 invalidCodes 并继续提交新 6 位码至 Store 完成认证。
+			if ch.verification.client != nil && ch.verification.state != nil && ch.verification.state.Continuation != "" {
+				if err := ch.verification.validateMethod(method, phoneID); err != nil {
+					return err
+				}
+				if err := ch.verification.client.VerifyCode(op, ch.verification.state, method, phoneID, string(code)); err != nil {
+					if errors.Is(err, applenative.ErrVerificationCode) {
+						ch.invalidCodes++
+						if ch.invalidCodes >= maxInvalidCodes {
+							s.removeStoreChallenge(accountID, id)
+						}
+					} else if ch.lifetime.Err() != nil || storeVerificationSourceError(err) {
+						s.removeStoreChallenge(accountID, id)
+					}
+					return err
+				}
+				ch.gsaVerified = true
+				ch.storeRetryAllowed = false
+				ch.verifiedMethod, ch.verifiedPhoneID = method, phoneID
+				ch.verification.method, ch.verification.phoneID = method, phoneID
+				ch.verification.autoSentPendingPhone = false
+			}
 		}
 		if err := s.checkStoreChallengeSource(op, ch); err != nil {
 			s.removeStoreChallenge(accountID, id)
@@ -582,11 +714,17 @@ func (s *Service) verifyStoreSessionWithMethod(ctx context.Context, accountID, a
 			return ErrChallengeExpired
 		}
 		if err != nil {
-			if errors.Is(err, applenative.ErrVerificationCode) || errors.Is(err, applenative.ErrStoreTwoFactor) || errors.Is(err, applenative.ErrStoreRejected) {
+			// Only increment invalidCodes when Apple explicitly rejects the verification code.
+			// Upstream/edge rejections (e.g. HTTP 204 ErrStoreRejected) are not invalid-code attempts.
+			if errors.Is(err, applenative.ErrVerificationCode) || errors.Is(err, applenative.ErrStoreTwoFactor) {
 				ch.invalidCodes++
 				if ch.invalidCodes >= maxInvalidCodes {
 					s.removeStoreChallenge(accountID, id)
+				} else if ch.gsaVerified {
+					ch.storeRetryAllowed = true
 				}
+			} else if errors.Is(err, applenative.ErrStoreRejected) && ch.gsaVerified && ch.invalidCodes < maxInvalidCodes {
+				ch.storeRetryAllowed = true
 			}
 			return err
 		}
@@ -638,8 +776,16 @@ func (s *Service) saveStoreIdentity(ctx context.Context, account domain.Account,
 	if err != nil {
 		return StoreSession{AuthAttempts: identity.Attempts}, err
 	}
+	var frameworkState string
+	if identity.FrameworkState != nil {
+		raw, err := json.Marshal(identity.FrameworkState)
+		if err != nil {
+			return StoreSession{AuthAttempts: identity.Attempts}, err
+		}
+		frameworkState = string(raw)
+	}
 	row := store.AppleStoreSession{AccountID: account.ID, AccountEmail: account.Email, AppleID: accountAppleLoginID(account), GUID: identity.GUID,
-		StoreFront: identity.StoreFront, Currency: identity.Currency, Pod: identity.Pod, Status: "authenticated", Ciphertext: ciphertext}
+		StoreFront: identity.StoreFront, Currency: identity.Currency, Pod: identity.Pod, Status: "authenticated", Ciphertext: ciphertext, FrameworkState: frameworkState}
 	if len(savedRevision) > 0 {
 		row.ExpectedAutoLoginRevision = savedRevision[0]
 	}
@@ -647,6 +793,7 @@ func (s *Service) saveStoreIdentity(ctx context.Context, account domain.Account,
 	if err := s.repo.SaveAppleStoreSession(ctx, row, proxyRevision(account)); err != nil {
 		return StoreSession{AuthAttempts: identity.Attempts}, err
 	}
+	s.notifyRuntimePlanChanged(account.ID)
 	s.storeAutoMu.Lock()
 	if attempt := s.storeAuto[account.ID]; attempt != nil && attempt.done == nil {
 		delete(s.storeAuto, account.ID)

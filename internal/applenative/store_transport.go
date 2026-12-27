@@ -57,6 +57,17 @@ func validStoreHTTPURL(u *url.URL) bool {
 	if host == "speedysub.itunes.apple.com" {
 		return strings.HasPrefix(u.Path, "/subscription/")
 	}
+	if host == "finance-app.itunes.apple.com" {
+		if strings.Contains(u.Path, "..") || strings.Contains(u.Path, `\`) {
+			return false
+		}
+		return u.Path == "/redeem" ||
+			strings.HasPrefix(u.Path, "/redeem/") ||
+			strings.HasPrefix(u.Path, "/WebObjects/MZFinance.woa/wa/") ||
+			u.Path == "/WebObjects/MZFinance.woa/DirectAction/termsPage" ||
+			strings.HasPrefix(u.Path, "/account/") ||
+			u.Path == "/bag.xml"
+	}
 	return storeBuyHost(host) && (strings.HasPrefix(u.Path, "/WebObjects/MZFinance.woa/wa/") || u.Path == "/WebObjects/MZFinance.woa/DirectAction/termsPage")
 }
 
@@ -83,16 +94,49 @@ func validStoreAuthURL(raw string) bool {
 	return (host == "auth.itunes.apple.com" || storeBuyHost(host)) && storeAuthPath(u.Path, host == "auth.itunes.apple.com")
 }
 
+// StoreHTTPTransportOptions configures optional double-hop proxy and session
+// keying metadata forwarded to the sidecar /v1/store/http endpoint.
+type StoreHTTPTransportOptions struct {
+	ProxyURL         string
+	UpstreamProxyURL string
+	AccountKey       string
+	DirectEgress     bool
+	Timeout          time.Duration
+}
+
 type storeSidecarTransport struct {
-	client   *DeviceSidecarClient
-	proxyURL string
-	timeout  time.Duration
+	client           *DeviceSidecarClient
+	proxyURL         string
+	upstreamProxyURL string
+	accountKey       string
+	directEgress     bool
+	timeout          time.Duration
 }
 
 // StoreHTTPTransport forwards finalized bytes; the sidecar never chooses a bag
 // endpoint, rewrites a plist, or follows redirects on behalf of the Go client.
 func (c *DeviceSidecarClient) StoreHTTPTransport(proxyURL string, timeout time.Duration) http.RoundTripper {
-	return &storeSidecarTransport{client: c, proxyURL: proxyURL, timeout: timeout}
+	return c.StoreHTTPTransportWithOptions(StoreHTTPTransportOptions{
+		ProxyURL: proxyURL,
+		Timeout:  timeout,
+	})
+}
+
+// StoreHTTPTransportWithOptions constructs a sidecar Store HTTP transport with
+// explicit double-hop proxy and per-account session key passthrough.
+func (c *DeviceSidecarClient) StoreHTTPTransportWithOptions(opts StoreHTTPTransportOptions) http.RoundTripper {
+	upstreamProxyURL := strings.TrimSpace(opts.UpstreamProxyURL)
+	if upstreamProxyURL == "" && !opts.DirectEgress && c != nil && c.deviceOptions != nil {
+		upstreamProxyURL = strings.TrimSpace(c.deviceOptions.UpstreamProxyURL)
+	}
+	return &storeSidecarTransport{
+		client:           c,
+		proxyURL:         strings.TrimSpace(opts.ProxyURL),
+		upstreamProxyURL: upstreamProxyURL,
+		accountKey:       strings.TrimSpace(opts.AccountKey),
+		directEgress:     opts.DirectEgress,
+		timeout:          opts.Timeout,
+	}
 }
 
 const (
@@ -151,14 +195,17 @@ func (t *storeSidecarTransport) RoundTrip(req *http.Request) (*http.Response, er
 		defer cancel()
 	}
 	input := struct {
-		Method    string      `json:"method"`
-		URL       string      `json:"url"`
-		Headers   http.Header `json:"headers"`
-		Body      string      `json:"body_b64"`
-		ProxyURL  string      `json:"proxy_url"`
-		TimeoutMS int64       `json:"timeout_ms"`
-	}{req.Method, req.URL.String(), req.Header.Clone(), base64.StdEncoding.EncodeToString(body), t.proxyURL, wireTimeoutMS}
-	defer func() { input.Body, input.ProxyURL = "", "" }()
+		Method           string      `json:"method"`
+		URL              string      `json:"url"`
+		Headers          http.Header `json:"headers"`
+		Body             string      `json:"body_b64"`
+		ProxyURL         string      `json:"proxy_url"`
+		UpstreamProxyURL string      `json:"upstream_proxy_url,omitempty"`
+		AccountKey       string      `json:"account_key,omitempty"`
+		DirectEgress     bool        `json:"direct_egress,omitempty"`
+		TimeoutMS        int64       `json:"timeout_ms"`
+	}{req.Method, req.URL.String(), req.Header.Clone(), base64.StdEncoding.EncodeToString(body), t.proxyURL, t.upstreamProxyURL, t.accountKey, t.directEgress, wireTimeoutMS}
+	defer func() { input.Body, input.ProxyURL, input.UpstreamProxyURL = "", "", "" }()
 	var output struct {
 		Status  int         `json:"status"`
 		Proto   string      `json:"proto"`
@@ -202,10 +249,39 @@ type StoreSAPSignInput struct {
 	CertURL          string
 	Version          uint32
 	Body             []byte
+	UserAgent        string
+	OSVersion        string
 	ProxyURL         string
 	UpstreamProxyURL string
 	DirectEgress     bool
 	Timeout          time.Duration
+}
+
+type storeSAPSignContextKey struct{}
+
+type storeSAPSignContext struct {
+	userAgent string
+	osVersion string
+}
+
+func withStoreSAPSignContext(ctx context.Context, userAgent, osVersion string) context.Context {
+	ua := strings.TrimSpace(userAgent)
+	osVer := strings.TrimSpace(osVersion)
+	if ua == "" && osVer == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, storeSAPSignContextKey{}, storeSAPSignContext{
+		userAgent: ua,
+		osVersion: osVer,
+	})
+}
+
+func storeSAPSignContextFrom(ctx context.Context) (string, string) {
+	if ctx == nil {
+		return "", ""
+	}
+	meta, _ := ctx.Value(storeSAPSignContextKey{}).(storeSAPSignContext)
+	return meta.userAgent, meta.osVersion
 }
 
 func validStoreSAPSignature(signature string) bool {
@@ -225,6 +301,23 @@ func (c *DeviceSidecarClient) SignStoreSAP(ctx context.Context, input StoreSAPSi
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	ctxUA, ctxOS := storeSAPSignContextFrom(ctx)
+	userAgent := strings.TrimSpace(input.UserAgent)
+	if userAgent == "" {
+		// Never fall back to c.deviceOptions.UserAgent (which carries akd/1.0 for GSA).
+		userAgent = ctxUA
+	}
+	osVersion := strings.TrimSpace(input.OSVersion)
+	if osVersion == "" {
+		osVersion = ctxOS
+	}
+	if osVersion == "" && c != nil && c.deviceOptions != nil {
+		osVersion = strings.TrimSpace(c.deviceOptions.OSVersion)
+	}
+	if strings.ContainsAny(userAgent, "\r\n\x00") || len(userAgent) > 256 ||
+		strings.ContainsAny(osVersion, "\r\n\x00;()") || len(osVersion) > 32 {
+		return "", ErrSidecarFailed
+	}
 	var clientTimeout time.Duration
 	if c != nil {
 		clientTimeout = c.timeout
@@ -242,11 +335,13 @@ func (c *DeviceSidecarClient) SignStoreSAP(ctx context.Context, input StoreSAPSi
 		CertURL          string `json:"cert_url"`
 		Version          uint32 `json:"version"`
 		Body             []byte `json:"body_b64"`
+		UserAgent        string `json:"user_agent,omitempty"`
+		OSVersion        string `json:"os_version,omitempty"`
 		ProxyURL         string `json:"proxy_url,omitempty"`
 		UpstreamProxyURL string `json:"upstream_proxy_url,omitempty"`
 		DirectEgress     bool   `json:"direct_egress,omitempty"`
 		TimeoutMS        int64  `json:"timeout_ms"`
-	}{input.HardwareHex, input.SetupURL, input.CertURL, input.Version, input.Body, input.ProxyURL, input.UpstreamProxyURL, input.DirectEgress, wireTimeoutMS}
+	}{input.HardwareHex, input.SetupURL, input.CertURL, input.Version, input.Body, userAgent, osVersion, input.ProxyURL, input.UpstreamProxyURL, input.DirectEgress, wireTimeoutMS}
 	var output struct {
 		Signature string `json:"signature_b64"`
 	}

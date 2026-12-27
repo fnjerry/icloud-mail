@@ -287,6 +287,7 @@ func (s *Service) loadPlusOverview(ctx context.Context, id, adminID int64, refre
 				if err := repo.SaveApplePlusSnapshot(workCtx, row, native.SessionCiphertext, commerce.Ciphertext); err != nil {
 					return result, err
 				}
+				s.notifyRuntimePlanChanged(id)
 			}
 		}
 		return result, nil
@@ -301,7 +302,7 @@ func (s *Service) loadPlusOverview(ctx context.Context, id, adminID int64, refre
 		result, err = s.plusRefresh.doBounded(waitCtx, id, func() (PlusOverview, error) {
 			return runRefresh(context.WithoutCancel(ctx))
 		})
-		if (errors.Is(err, ErrOverviewBusy) || (errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil)) {
+		if errors.Is(err, ErrOverviewBusy) || (errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil) {
 			if cached, cacheErr := s.cachedPlusOverview(ctx, id, adminID); cacheErr == nil {
 				return cached, nil
 			}

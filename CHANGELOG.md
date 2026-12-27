@@ -2,6 +2,44 @@
 
 本文件记录 `t508708/icloud-mail` 的发布版本，与 API 路径、数据库 schema 和邮箱凭据版本分别管理。
 
+## v0.3.0-rc.11 - 2026-12-26
+
+- **运行期 PostgreSQL 零空转重构、HOT 写放大根治与全控制台 SLA 全面提速**：
+  - **消除高频读写、全表/索引扫表与写放大**：清理 5 个伤 HOT/冗余索引（覆盖 `account_runtime_leases`、`apple_family_snapshots`、`account_jobs`、`pool_members` 等核心热表），启动自检 `pg_stat_user_tables` 统计缺失并按需执行 `ANALYZE`；落地 `account_runtime_leases` 增量续租、`apple_family_snapshots` 内容无变更跳过覆写、`pool_members` 零扫表精准查询与停用账号非心跳僵尸任务自动清理（`cancelled`）；生产实测稳态下 `account_runtime_leases` HOT 更新率从 `0.35%` 提升至 `100.00%`、`apple_aps_devices` HOT 率达 `100.00%`、`pool_members` 与 `apple_family_snapshots` 稳态零扫表/零无效写。
+  - **后台调度全面事件驱动化与 IMAP 503 根治**：将自动建号（`autocreate`）、Webhook 投递、邮箱池维护与后台设备作业从高频盲轮询重构为事件驱动唤醒与精准到期调度；实现 IMAP 同步连接分流抢占与人工操作通道优先解阻，消除业务高峰收信 503 与长轮询积压。
+  - **管理台慢查询与 SLA 下推优化**：将运维概览、仪表盘聚合、审计日志、账号健康列表及 SLA 百分位统计下推至 PostgreSQL 并补齐复合索引；前端落地按接口类型分层超时、SWR 请求去重、保活状态精准刷新与详情页零卡顿体验。
+- **Apple 原生协议、Sidecar 原子发布与收件链路全栈复检修复**：
+  - **APS 证书强续期闭环与 Sidecar 原子隔离**：在 `apple_aps_devices` 引入 `rotation_reregister_pending` 持久化标记并与 `withDeviceOpPermit` / `RemoveAccountDevice` / `ClearAppleAPSRegistration` 原子协同，彻底消除证书轮换重注册竞态、移除当前设备后误重注册、旧保活报错覆写以及 `last_error_message` 清理边界缺陷；在 `sidecar/apple-device/server.py` 为 `force_renew` 与 `restore_snapshot` 的 `os.rename` 补齐目录 `fsync` 失败即时隔离机制（`_quarantine_profile`），确保半落盘设备配置绝不被消费。
+  - **Store 204/2FA、GSA 凭据错误与 Delegate 原生协议加固**：修复 Store 204 重签与本机 2FA 协议、首次 `DiscoverPhones` 返回 201 `AutoSent` 且空 `Continuation` 遗漏冷却、以及 `!hasLiveGSA` 重建遇 `noTrustedDevices=true` 时残留旧 SMS 挑战与摘要不同步缺陷；修复 GSA 密码/凭据错误被误包装问题并在前后端精准透传真实错误；强化 `DELEGATE_MOBILEME_STATUS_1` / 未激活 / 分区不匹配诊断提示，完善原生条款自动同意与跨区自愈能力，并增加 Apple 上游协议漂移防护。
+  - **收件尾置 `X-ICLOUD-HME` 头保真与 18 项误拦截清零**：修复 IMAP 抓取截断导致 Apple 尾置 `X-ICLOUD-HME` 路由头丢失进而无法归属隐藏邮箱的问题；全面清理此前 87 条批量安全加固引入的 18 项真实业务误拦截（涵盖直连 IMAP 代理回退、受控 DNS/TUN Fake-IP 策略、共享接收器独立排空游标 `forward_drain_sync_states`、Public IMAP 跨消息流式扫描预算、自动登录接码提取与 Let's Encrypt / Kubernetes 合法符号链接权限校验），保留全部安全底线并补齐双面回归测试。
+- **主号与子号批量新增 / 批量删除全栈落地**：
+  - 新增主号与子号批量创建及批量删除管理端接口与前端树状表格中英双语交互（支持文本批量导入、角色/代理配置、部分失败明细回显与逐项结果追踪），内置 RBAC 权限校验、代理地理探测复用与防封节流护栏，同步更新 [docs/openapi.yaml](docs/openapi.yaml) 与内置 `/docs/` 文档。
+
+## v0.3.0-rc.10 - 2026-12-25
+
+- **全仓顶级工程打磨（深水区边界漏洞清零、全链路 10x~100x 性能重构、Native-First 原生设备化与全仓大瘦身，非测试代码净减约 8,300+ 行）**：
+  - **深水区并发、安全与逻辑边界漏洞清零**：
+    - 跨租户与取件并发隔离：`poolCreateIntent` 强制钳制 `FreshOnly=true` 且在 `wait_seconds > 0` 时于创建意图/租约前先完成 `pickupAdmission` 准入占位（满额 503 零意图/租约泄漏，并由 `heldSlot`/`heldWaiter` 幂等防重复占位）；`store.CreatePoolIntent` 严格执行时间界限隔离，防止读取创建意图前的历史邮件。
+    - 认证、代理隔离与急停可靠性：修复永久封号 `frozen_until=NULL` 语义、`resolveAccountEgress` 严格独立代理与 NAC fail-closed、停机阶段 `lifecyclePermit` 15s 死锁、`PanicStop` 同步联动 `CancelAllAPSWorkers` 与 IMAP `EvictAllIdleConnections()`（含 IDLE 续期急停检查）、`keepStoreChallenge` 泛型挑战生命周期注册表覆写先退役/锁外 `dispose()` 与 `atomic.Bool` 竞态防护、`runtime_http.go` 错误精确分类及 `egress_breaker.go` 升序不变量校验。
+    - 缓存、存储与同步边界：凭据轮换/退休触发热缓存全量失效、`mailbox_hot_cache.go` `(epoch, aliasEpoch)` 双重令牌防竞态与 `aliasEpoch` 8192 上限防泄漏、`mailboxCoreWriteSQL` 零分配词法分词白名单防 SQL 误判、瞬态 IO 故障不再误标 `.eml` 为 `missing`、`truncateUTF8` 多字节安全截断、`alias_demand_search.go` 最小堆淘汰/重发现清旧游标/最老连续批次推进、`publicimap` 分离 `rawBudget` 与 `decodeBudget` 及双指针 Range 解析、`authFailureLimiter.reset` 保留 IP 聚合桶、`demandLimiter.wake` 事后置冷却、`webhook` 归零自动删键防 map 泄漏、`admin_inbox_search.go` 截断前正确排序、`alias_creation_jobs.go` 锁外执行、`SAPSignerPool` 冷启动 `reserved_mode` 隔离以及前端切号跨号竞态与 4 项 `useAsyncAction` 状态复位。
+  - **全链路 10x~100x 核心性能重构**：
+    - 存储与检索层：`ListAdminOperators` 消除 6×N N+1 查询；新增 `ListPublicMailboxMessagesSnapshot` / `GetPublicMailboxStatusCounts` 高速快照与 3 条邮箱池/Webhook 部分索引；收件箱检索落地 `EXISTS` 短路与可选 `pg_trgm` GIN 索引（含托管库无扩展 `undefined_object` 优雅兜底）；`archive_read.go` 增加 inode/mtime/size SHA-256 2048 槽缓存。
+    - HTTP、协议与邮件层：按 `(account, proxy)` 隔离 HTTP/1.1 池化 Transport 与 `tls.NewLRUClientSessionCache(16)`，`runtimeInternalHTTPTransport`、`proxyGeoTransportPool` 与 `autologincode` 64 槽 LRU Transport 池复用；`secure` 热解密缓存单分片 8→64 槽并覆盖代理/密码密文；16 分片 Sharded LRU `emlPreviewCache`（64MB 预算）+ 4 并发批量预览；`admin_account_health.go` 页内解密 + 4s `singleflight`；`/dashboard/summary` 3s RBAC 隔离缓存 + 写失效；SSE `eventAuthRevision` Seqlock 锁外鉴权；`seen_worker.go` 批量预加载。
+    - Sidecar 与前端渲染：`nac-signer` 升级 `--worker` NDJSON 常驻进程池 + `NACSignerPool`（保留单次与三模式兼容）、`store_http.py` 复用只读 `SSLContext`、`.so` SHA-256 元数据缓存（零绕过强校验）；前端合并单实例窄容器 `MutationObserver`、`i18n` O(1) 扁平查找、核心容器 `contain: layout style` 与 `.lg-scrolling` 滚动期剥离昂贵 SVG 折射滤镜。
+  - **Native-First 原生设备化与全仓代码大瘦身**：
+    - 新建虚拟设备统一采用 v3 / `sidecar_adi` / macOS 15.x 规格（完整向后兼容既有 v0/v1/v2 与 `legacy_mbp_2018`）；移除失效 `/setup/web/activate_email/_`、死 `anisetteHeadersCache`、`device_fidelity_{suite,helpers}.go`、`admin_app_passwords.go` 及 4 条零引用重复路由（同步清理 `docs/openapi.yaml` 废弃路径，保留活跃的 `/device/app-passwords`）；`compose.sidecar.yaml` 将可选兼容服务 `anisette` 移入 `legacy-anisette` profile，默认部署直启纯原生 `device-sidecar`。
+    - 数据驱动瘦身：`encrypted_registry.go` 统一 14 张加密表元数据、Go 侧删除 30 个零引用死函数与重复代码；抽离 `sidecar/apple-device/common_proc.py` 与表驱动 `nac-signer` shim 注册；前端引入 `schema.js`/`coerce.js`/`useManagedPolling.js`/`useAsyncAction.js` 压缩 Normalizer 与字典（生产 JS 净减 `-5,100+` 行）、语义 CSS 变量合并消除重复选择器与 72 个死变量/87 个死类块（CSS 净减 `-3,338` 行，14 态 × 15 组件像素级零回归）。
+- **全仓 87 条安全与稳定性 Issues（`#4`～`#90`）全面根治与防线加固**：
+  - 全面排查并修复涵盖原生协议（SRP/GSA/MME/Store/多币种）、家庭组防封与锁顺序、PostgreSQL 存储与事务一致性、HTTP 鉴权/限流/CSRF/SSRF/脱敏/凭据安全、Sidecar C/Go/Python 安全边界、CI 依赖漏洞扫描（`govulncheck` / `gosec`）、密钥权限检查、配置安全默认值及前端交互/可达性等全部有效 Issues，同步补全回归测试与自动化安全检查。
+- **全仓本地限流、出口熔断与风控冷却机制统一根治（彻底消除 `503 EGRESS_CIRCUIT_OPEN` 共享代理连坐与误冻/误拦）**：
+  - **解除单号锁号连坐共享代理出口 & 启动自动清洗遗留脏熔断**：彻底移除 `applefamily.EgressBreaker.observeLocked` 中单号锁号一步熔断整个共享代理出口的 `risk_lock_cascade` 逻辑（单号锁号仅隔离该异常账号 `acct` 电路，共享出口仅在多号风控级联达阈值时阻断后台自动任务）；`RestorePersistedStates` 清洗范围扩展至所有共享出口 key 上历史遗留的 `risk_lock_cascade` 脏锁并回调同步清理数据库；新增结构化 `*EgressOpenError` 与 `IsOpenFor(identity, manual)`/`OpenError(identity)`。
+  - **手动交互独立旁路 & 消除信号污染、17ms 双重记账与 409 误冻 72h**：重构 `EgressBreaker.begin(identity, true)` 使用独立 `manualBypass`/`acctBypass`（绝不抢占后台半开单探针、不受 1024 槽位满阻断；手动成功后仅清非风控 `network`/单号冷却、严格保留 `sharedRateUntil`/`rateEvents`/`riskEvents` 并触发带序号持久化）；移除 `guardEgress` 中会用中间 429 覆盖成功 `nil` 的 `replaceOnNil`，将 `guardEgress`/`guardAccountEgress` 升级为返回 `(ctx, finish, err)` 并以共享原子标记 `egressRiskGuard` 确保同链路内 `recordAccountRiskState` 最多记账 1 次（同步移除 `native_auth_finish.go` 重复调用）；停止将 `DELEGATE_HTTP_409_ICLOUD_UNSUPPORTED_DEVICE` 写入 72h 账号冻结、在 `accountRiskPause` 放行历史态并新增 `store.ClearUnsupportedDeviceRiskStates` 于启动阶段幂等清理历史误冻记录；`WaitSensitiveOpPace*` 与 `checkAccountEgressAvailable` 对手动交互全面豁免。
+  - **严格隔离手动交互与后台/批量流量边界**：新增 `netproxy.WithoutManualEgress(ctx)`；管理端中间件 `adminAPIManualEgress` 仅对写操作（`POST`/`PUT`/`PATCH`/`DELETE`）及显式 `GET ?refresh=1/true` 注入手动标记（普通只读 `GET` 绝不误标）；全部后台异步与批量任务执行器入口（批量作业、批量建/删别名、邮箱池退役/对账、设备能力刷新、自愈巡检与默认同步队列）统一显式剥离 `WithoutManualEgress`。
+  - **后台自动登录按代理路由隔离冷却 & 手动按需穿透退避**：将 `hmesync` 全局 `bgAutoLoginCooldownUntil` 重构为按代理路由键 `routeKey` 隔离的 `bgAutoLoginRouteCooldowns`（锁外解析路由、惰性过期清理 + 1024 容量上限），`acquireBackgroundAutoLoginPermit` 在抢占并发信号量 `sem` 前等待前台认证与同路由冷却（抢槽后二次复查不满足即释放 `sem`），彻底杜绝单出口 429 连坐其他代理账号；在 `store.AccountAutoLoginDemand` 新增 `BypassBackoff`（清 `next_attempt_at` 唤醒 `retry_wait -> idle` 同时严格保留 `failures`/`last_error_code` 且不越权清 `needs_action`），`hmesync.requestHMEConnection` 对手动按需操作穿透旧后台退避不再误报 `HME_CONNECTION_RETRY_WAIT`。
+  - **根治家庭组风控查询 `SQLSTATE 42703` & 打通手动同步穿透自愈隔离**：重写 `store.ListFamilyGroupAccountIDs` 改查真实存在的 `apple_family_snapshots.members_json`（异常/空快照安全降级、复用 `ResolveFamilyMembers` 按 `icloud` 唯一身份反查排序去重），并强制输出 SHA-256 脱敏稳定指纹 `family:<hex16>`（零明文 AppleID 泄露）；`syncer.QueueAccountSync` 对非手动隔离账号入队前置拦截返回 `ErrAccountQuarantined`，单号手动同步通过 `Server.SetManualSync` 穿透目标账号自身隔离并在成功后自动恢复健康态（严格保护共享收件器所有者独立隔离）。
+  - **全量防封/熔断/冷却响应透出 `Retry-After`、精确原因与前端无损展示**：统一 `EGRESS_CIRCUIT_OPEN`、`ACCOUNT_RISK_FROZEN`、`FAMILY_RISK_OBSERVE_COOLDOWN`、`ANISETTE_REPROVISION_RATE_LIMITED`、`SELF_HEAL_COOLDOWN` 透出 `Retry-After` 响应头、剩余秒数中文原因与结构化 `details`（`ACCOUNT_SELF_HEAL_ISOLATED` 映射 `409`）；`web/src/utils/twoFactorCopy.js` 补齐自愈隔离与冷却词条并在中文下优先保留服务端精确原因与剩余时间，英文下按 `retry_after_seconds` 追加倒计时。
+  - **补齐 4 套端到端专项回归测试**：新增 `internal/applefamily/egress_antiban_unification_test.go`、`internal/hmesync/route_cooldown_and_demand_test.go`、`internal/httpserver/manual_egress_antiban_errors_test.go` 与 `internal/syncer/manual_self_heal_test.go`，同步完善 `internal/netproxy/egress_pacer_test.go`、`internal/store/{antiban_extended_test.go,antiban_guard_test.go,auto_login_test.go}` 与 `web/src/utils/twoFactorCopy.test.js`。
+
 ## v0.3.0-rc.9 - 2026-12-25
 
 - **彻底根治高频 Apple HTTP 429 限流与后台 13~15 分钟自动重登风暴（5 项底层协议与调度根因修复，零人为睡眠/本地排队补丁）**：

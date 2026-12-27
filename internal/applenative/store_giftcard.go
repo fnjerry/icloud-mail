@@ -92,22 +92,28 @@ func validGiftCardBagURL(raw string) (*url.URL, bool) {
 	if host == "" || strings.HasPrefix(host, ".") {
 		return nil, false
 	}
-	if !(strings.HasSuffix(host, ".itunes.apple.com") || strings.HasSuffix(host, ".apple.com")) {
+	if host != "finance-app.itunes.apple.com" && !storeBuyHost(host) {
 		return nil, false
 	}
-	if u.Path != "" && strings.Contains(u.Path, "..") {
+	if u.Path != "" && (strings.Contains(u.Path, "..") || strings.Contains(u.Path, `\`)) {
 		return nil, false
 	}
 	return u, true
 }
 
-// ValidGiftCardSubmitURL validates that submitURL targets an allowed Apple Store HTTPS endpoint.
+// ValidGiftCardSubmitURL validates that submitURL targets an allowed Apple Store
+// finance/redeem HTTPS endpoint and path.
 func ValidGiftCardSubmitURL(raw string) bool {
 	u, ok := validGiftCardBagURL(raw)
 	if !ok {
 		return false
 	}
-	return u.Path != "" && strings.HasPrefix(u.Path, "/") && !strings.Contains(u.Path, "..")
+	if u.Path == "" || !strings.HasPrefix(u.Path, "/") || strings.Contains(u.Path, "..") || strings.Contains(u.Path, `\`) {
+		return false
+	}
+	return u.Path == "/redeem" ||
+		strings.HasPrefix(u.Path, "/redeem/") ||
+		strings.HasPrefix(u.Path, "/WebObjects/MZFinance.woa/wa/")
 }
 
 func (c *StoreClient) validateGiftCardSession(identity StoreIdentity) error {
@@ -131,7 +137,7 @@ func (c *StoreClient) loadGiftCardRedeemLandingURL(ctx context.Context, identity
 		persona = identity.Persona
 	}
 	applyPersonaRouteHeaders(req, persona.Route)
-	applyStoreConfigurator221Headers(req, persona)
+	applyStoreConfiguratorHeaders(req, persona)
 	req.Header.Set("Accept", "application/xml, text/xml, */*")
 	req.Header.Set("X-Apple-Store-Front", identity.StoreFront)
 
@@ -215,7 +221,7 @@ func (c *StoreClient) PrepareGiftCardRedeem(ctx context.Context, identity StoreI
 			return GiftCardPrepareResult{}, ErrStoreRejected
 		}
 		applyPersonaRouteHeaders(req, persona.Route)
-		applyStoreConfigurator221Headers(req, persona)
+		applyStoreConfiguratorHeaders(req, persona)
 		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 		req.Header.Set("X-Dsid", identity.Secrets.DSID)
 		req.Header.Set("iCloud-DSID", identity.Secrets.DSID)
@@ -511,7 +517,13 @@ func (c *StoreClient) SubmitGiftCardRedeem(ctx context.Context, identity StoreId
 		}
 		c.sapBag, c.sapBagGUID = &bag, identity.GUID
 	}
-	signature, signErr := c.SAPSigner(ctx, identity.GUID, *c.sapBag, body)
+	signClient := c
+	if identity.Persona.HardwareProfile.OSVersion != "" {
+		copied := *c
+		copied.Persona = persona
+		signClient = &copied
+	}
+	signature, signErr := signClient.signStoreSAP(ctx, identity.GUID, *c.sapBag, body)
 	if signErr != nil || !validStoreSAPSignature(signature) {
 		return GiftCardRedeemResult{}, ErrStoreRedeemUnavailable
 	}
@@ -522,7 +534,7 @@ func (c *StoreClient) SubmitGiftCardRedeem(ctx context.Context, identity StoreId
 	}
 	req.GetBody = nil
 	applyPersonaRouteHeaders(req, persona.Route)
-	applyStoreConfigurator221Headers(req, persona)
+	applyStoreConfiguratorHeaders(req, persona)
 	if c.AnisetteHeaders != nil {
 		fresh, anisetteErr := c.AnisetteHeaders(ctx)
 		if anisetteErr != nil {
@@ -701,11 +713,29 @@ func hasGiftCardConfirmationDialog(doc map[string]any) bool {
 	return false
 }
 
+func sanitizeGiftCardErrorCode(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "0" {
+		return ""
+	}
+	if len(s) > 32 || strings.ContainsRune(s, '@') {
+		return "upstream_error"
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		valid := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+			(b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+		if !valid {
+			return "upstream_error"
+		}
+	}
+	return s
+}
+
 func giftCardErrorNumber(doc map[string]any) string {
 	for _, key := range []string{"errorNumber", "failureType", "errorCode"} {
-		val := strings.TrimSpace(storeValue(doc[key]))
-		if val != "" && val != "0" {
-			return val
+		if code := sanitizeGiftCardErrorCode(storeValue(doc[key])); code != "" {
+			return code
 		}
 	}
 	return ""
@@ -868,6 +898,8 @@ func isAllASCIIDigits(s string) bool {
 
 func giftCardCurrencyMinorDigits(currency string) int {
 	switch strings.ToUpper(strings.TrimSpace(currency)) {
+	case "BIF", "CLP", "DJF", "GNF", "ISK", "JPY", "KMF", "KRW", "PYG", "RWF", "TWD", "UGX", "VND", "VUV", "XAF", "XOF", "XPF":
+		return 0
 	case "BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND":
 		return 3
 	default:
@@ -875,8 +907,31 @@ func giftCardCurrencyMinorDigits(currency string) int {
 	}
 }
 
+func isAllZeroGiftCardFraction(s string) bool {
+	return s == "0" || s == "00"
+}
+
+func parseGiftCardGroupedInteger(intPart string, grpSep byte) (string, bool) {
+	groups := strings.Split(intPart, string(grpSep))
+	if len(groups) < 2 || len(groups[0]) < 1 || len(groups[0]) > 3 || !isAllASCIIDigits(groups[0]) {
+		return "", false
+	}
+	var digits strings.Builder
+	digits.WriteString(groups[0])
+	for _, g := range groups[1:] {
+		if len(g) != 3 || !isAllASCIIDigits(g) {
+			return "", false
+		}
+		digits.WriteString(g)
+	}
+	if digits.Len() < 1 || digits.Len() > 14 {
+		return "", false
+	}
+	return digits.String(), true
+}
+
 func parseGiftCardAmount(numPart string, maxFracDigits int) (int64, bool) {
-	if numPart == "" || maxFracDigits < 2 || maxFracDigits > 3 {
+	if numPart == "" || maxFracDigits < 0 || maxFracDigits > 3 {
 		return 0, false
 	}
 	for i := 0; i < len(numPart); i++ {
@@ -887,6 +942,69 @@ func parseGiftCardAmount(numPart string, maxFracDigits int) (int64, bool) {
 	}
 	dots := strings.Count(numPart, ".")
 	commas := strings.Count(numPart, ",")
+	if maxFracDigits == 0 {
+		switch {
+		case dots == 0 && commas == 0:
+			if len(numPart) > 14 || !isAllASCIIDigits(numPart) {
+				return 0, false
+			}
+			n, err := strconv.ParseInt(numPart+"000", 10, 64)
+			return n, err == nil
+		case dots > 0 && commas > 0:
+			// Grouped zero-decimal amount with explicit all-zero fractional suffix
+			// (e.g. "1,000.00", "1.000,00", "1,000.0").
+			lastDot := strings.LastIndexByte(numPart, '.')
+			lastComma := strings.LastIndexByte(numPart, ',')
+			var decPos int
+			var grpSep byte
+			if lastDot > lastComma {
+				if dots != 1 || lastComma >= lastDot {
+					return 0, false
+				}
+				decPos, grpSep = lastDot, ','
+			} else {
+				if commas != 1 || lastDot >= lastComma {
+					return 0, false
+				}
+				decPos, grpSep = lastComma, '.'
+			}
+			intPart := numPart[:decPos]
+			fracPart := numPart[decPos+1:]
+			if !isAllZeroGiftCardFraction(fracPart) {
+				return 0, false
+			}
+			digits, ok := parseGiftCardGroupedInteger(intPart, grpSep)
+			if !ok {
+				return 0, false
+			}
+			n, err := strconv.ParseInt(digits+"000", 10, 64)
+			return n, err == nil
+		case (commas >= 1 && dots == 0) || (dots >= 1 && commas == 0):
+			sep := byte(',')
+			sepCount := commas
+			if dots > 0 {
+				sep = '.'
+				sepCount = dots
+			}
+			if digits, ok := parseGiftCardGroupedInteger(numPart, sep); ok {
+				n, err := strconv.ParseInt(digits+"000", 10, 64)
+				return n, err == nil
+			}
+			// Also accept plain integer with 1..2 all-zero fractional digits
+			// (e.g. "150.00", "150.0", "150,00") without allowing non-zero fractions
+			// or malformed grouping.
+			if sepCount == 1 {
+				intPart, fracPart, ok := strings.Cut(numPart, string(sep))
+				if ok && len(intPart) >= 1 && len(intPart) <= 14 && isAllASCIIDigits(intPart) && isAllZeroGiftCardFraction(fracPart) {
+					n, err := strconv.ParseInt(intPart+"000", 10, 64)
+					return n, err == nil
+				}
+			}
+			return 0, false
+		default:
+			return 0, false
+		}
+	}
 	switch {
 	case dots == 0 && commas == 0:
 		if len(numPart) > 14 || !isAllASCIIDigits(numPart) {
@@ -933,7 +1051,7 @@ func parseGiftCardAmount(numPart string, maxFracDigits int) (int64, bool) {
 		if digits.Len() < 1 || digits.Len() > 14 {
 			return 0, false
 		}
-		n, err := strconv.ParseInt(digits.String()+(fracPart+"000")[:3], 10, 64)
+		n, err := strconv.ParseInt(digits.String()+(fracPart + "000")[:3], 10, 64)
 		return n, err == nil
 	case dots == 1 && commas == 0, commas == 1 && dots == 0:
 		// For 2-decimal currencies, reject ambiguous 3-digit tails such as "1,234" or "0.001".
@@ -947,7 +1065,7 @@ func parseGiftCardAmount(numPart string, maxFracDigits int) (int64, bool) {
 			len(fracPart) < 1 || len(fracPart) > maxFracDigits || !isAllASCIIDigits(fracPart) {
 			return 0, false
 		}
-		n, err := strconv.ParseInt(intPart+(fracPart+"000")[:3], 10, 64)
+		n, err := strconv.ParseInt(intPart+(fracPart + "000")[:3], 10, 64)
 		return n, err == nil
 	default:
 		return 0, false

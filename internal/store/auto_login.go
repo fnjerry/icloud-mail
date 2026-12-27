@@ -116,6 +116,9 @@ func (s *Store) saveAccountAutoLoginConfigTx(ctx context.Context, tx *sql.Tx, ac
 		}
 		config.CredentialsCiphertext = upgradedCT
 	}
+	if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, config.CredentialsCiphertext); err != nil {
+		return err
+	}
 	now := timestamp(s.now())
 	if currentRevision == 0 {
 		_, err = s.txExecContext(ctx, tx, `INSERT INTO account_auto_login_configs
@@ -201,9 +204,10 @@ func scanAutoLoginState(row rowScanner) (domain.AccountAutoLoginState, error) {
 // ConfigRevision zero denotes a channel with no stored state.
 // Only explicit reconnects may clear a pause or reset transient backoff.
 type AccountAutoLoginDemand struct {
-	Expected     domain.AccountAutoLoginState
-	ResetAction  bool
-	ResetBackoff bool
+	Expected      domain.AccountAutoLoginState
+	ResetAction   bool
+	ResetBackoff  bool
+	BypassBackoff bool
 }
 
 // IsReconnectableAutoLoginAction identifies pauses an explicit request may retry.
@@ -298,6 +302,12 @@ func (s *Store) RequestAccountAutoLoginDemand(ctx context.Context, accountID, re
 					SET demanded_at = ?
 					WHERE account_id = ? AND channel = ? AND config_revision = ?`,
 					timestamp(demandedAt), accountID, state.Channel, revision)
+			} else if request.BypassBackoff && (state.Status == "idle" || state.Status == "retry_wait" || state.Status == "authenticated") {
+				_, err = s.txExecContext(ctx, tx, `UPDATE account_auto_login_states
+					SET status = CASE WHEN status = 'retry_wait' THEN 'idle' ELSE status END, next_attempt_at = NULL,
+						demanded_at = CASE WHEN demanded_at IS NULL OR demanded_at < ? THEN ? ELSE demanded_at END
+					WHERE account_id = ? AND channel = ? AND config_revision = ?`,
+					timestamp(demandedAt), timestamp(demandedAt), accountID, state.Channel, revision)
 			} else if state.Status != "logging_in" && state.Status != "waiting_code" {
 				_, err = s.txExecContext(ctx, tx, `UPDATE account_auto_login_states
 					SET demanded_at = CASE WHEN demanded_at IS NULL OR demanded_at < ? THEN ? ELSE demanded_at END

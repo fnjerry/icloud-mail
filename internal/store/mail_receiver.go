@@ -48,6 +48,12 @@ func (s *Store) migrateMailReceivers(ctx context.Context, tx *sql.Tx) error {
 		source_version BIGINT NOT NULL, account_id BIGINT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
 		uid_validity BIGINT NOT NULL, last_uid BIGINT NOT NULL, updated_at BIGINT NOT NULL,
 		active_window_since BIGINT NOT NULL DEFAULT 0, PRIMARY KEY(receiver_id,source_version))`,
+		`CREATE TABLE IF NOT EXISTS forward_drain_sync_states (
+		account_id BIGINT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+		receiver_id BIGINT NOT NULL REFERENCES mail_receivers(id) ON DELETE CASCADE,
+		source_version BIGINT NOT NULL,
+		uid_validity BIGINT NOT NULL, last_uid BIGINT NOT NULL, updated_at BIGINT NOT NULL,
+		active_window_since BIGINT NOT NULL DEFAULT 0, PRIMARY KEY(account_id,receiver_id,source_version))`,
 	} {
 		if _, err := tx.ExecContext(ctx, query); err != nil {
 			return err
@@ -197,6 +203,9 @@ func (s *Store) createMailReceiverTx(ctx context.Context, tx *sql.Tx, r MailRece
 	if err := s.checkSharedWebmailOwnerTx(ctx, tx, r); err != nil {
 		return r, err
 	}
+	if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, r.PasswordCiphertext); err != nil {
+		return r, err
+	}
 	err = s.txQueryRowContext(ctx, tx, `INSERT INTO mail_receivers(name,email,receiver_type,source_version,owner_account_id,health_status,last_error_message,shared,imap_host,imap_port,imap_username,password_ciphertext,enabled,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`, r.Name, r.Email, r.ReceiverType, r.SourceVersion, r.OwnerAccountID, r.HealthStatus, r.LastErrorMessage, r.Shared, r.IMAPHost, r.IMAPPort, r.IMAPUsername, r.PasswordCiphertext, r.Enabled, timestamp(r.CreatedAt), timestamp(r.UpdatedAt)).Scan(&r.ID)
 	if err != nil {
 		return r, err
@@ -208,6 +217,9 @@ func (s *Store) createMailReceiverTx(ctx context.Context, tx *sql.Tx, r MailRece
 			return r, err
 		}
 		r.PasswordCiphertext = upgradedPwd
+	}
+	if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, r.PasswordCiphertext); err != nil {
+		return r, err
 	}
 	return r, nil
 }

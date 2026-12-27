@@ -81,8 +81,7 @@ type NativeLoginOptions struct {
 }
 
 type nativeChallenge struct {
-	users                  int
-	retired                bool
+	challengeLifecycle
 	initializing           bool
 	syncDeviceRegistration bool
 	source                 domain.NativeSession
@@ -116,9 +115,6 @@ type nativeChallenge struct {
 	verifyAfter            time.Time
 	expiresAt              time.Time
 	invalidCodes           int
-	lifetime               context.Context
-	cancel                 context.CancelFunc
-	stopExpiry             func() bool
 	onboarding             bool
 	authCompleted          *NativeAuthResult
 	authCiphertext         string
@@ -339,7 +335,7 @@ func (s *Service) startNativeLoginWithID(ctx context.Context, accountID, adminID
 			ch              *nativeChallenge
 			deferredRiskErr error
 		)
-		finish, err := s.guardEgress(ctx, account)
+		ctx, finish, err := s.guardEgress(ctx, account)
 		if err != nil {
 			return err
 		}
@@ -434,7 +430,7 @@ func (s *Service) startNativeLoginWithID(ctx context.Context, accountID, adminID
 			if err := s.withNativeAuthSource(callCtx, ch, func() error { return nil }); err != nil {
 				return nil, err
 			}
-			preserveRemotePersona := ch.deviceProvider == "remote_v3" || identity.AdiPBB64 != ""
+			preserveRemotePersona := ch.deviceProvider != "sidecar_adi" && (ch.deviceProvider == "remote_v3" || identity.AdiPBB64 != "")
 			// 仅消费一次 ensureDevice 铸造的初始新鲜头并立即销毁，绝不跨请求缓存或复用任何 X-Apple-I-MD OTP。
 			headerMu.Lock()
 			var initial map[string]string
@@ -894,7 +890,7 @@ func (s *Service) requestNativeCode(ctx context.Context, accountID, adminID int6
 			if repairBridge == nil {
 				return ErrICloudMailBridgeRequired
 			}
-			finish, err := s.guardEgress(ctx, ch.account)
+			ctx, finish, err := s.guardEgress(ctx, ch.account)
 			if err != nil {
 				return err
 			}
@@ -927,7 +923,7 @@ func (s *Service) requestNativeCode(ctx context.Context, accountID, adminID int6
 		if now.Before(ch.requestAfter) {
 			return &applenative.RetryError{Kind: applenative.ErrCodeCooldown, After: ch.requestAfter.Sub(now)}
 		}
-		finish, err := s.guardEgress(ctx, ch.account)
+		ctx, finish, err := s.guardEgress(ctx, ch.account)
 		if err != nil {
 			return err
 		}
@@ -1044,7 +1040,7 @@ func (s *Service) verifyNativeCode(ctx context.Context, accountID, adminID int64
 		if err := ch.validateMethod(method, phoneID); err != nil {
 			return err
 		}
-		finish, err := s.guardEgress(opCtx, ch.account)
+		ctx, finish, err := s.guardEgress(ctx, ch.account)
 		if err != nil {
 			return err
 		}

@@ -70,8 +70,29 @@ func (s *Service) rotateAPSCertificate(ctx context.Context, accountID, ownerEpoc
 }
 
 func (s *Service) rotateAPSCertificateWithCodePermit(ctx context.Context, accountID, ownerEpoch int64) (rotationErr error) {
-	if s.sidecar == nil && s.sidecarPool == nil {
-		return nil
+	if pending, deviceName, err := s.apsRotationReregisterPending(ctx, accountID); err != nil {
+		return err
+	} else if pending {
+		if err := s.certificateRotationAllowed(ctx, accountID); err != nil {
+			return err
+		}
+		if _, err := s.apsAccount(ctx, accountID); err != nil {
+			return err
+		}
+		if _, err := s.certificateRotationLease(ctx, accountID, ownerEpoch); err != nil {
+			return err
+		}
+		if _, err := s.registerTrustedDeviceIfIntended(ctx, accountID, deviceName); err != nil {
+			if errors.Is(err, store.ErrNativeAccountChanged) {
+				return nil
+			}
+			return err
+		}
+		if _, err := s.certificateRotationLease(ctx, accountID, ownerEpoch); err != nil {
+			return err
+		}
+		_, err = s.ConnectAPS(ctx, accountID, 0)
+		return err
 	}
 	due, err := s.apsCertificateRotationDue(ctx, accountID)
 	if err != nil || !due {
@@ -94,75 +115,115 @@ func (s *Service) rotateAPSCertificateWithCodePermit(ctx context.Context, accoun
 	var mac []byte
 	defer func() { clear(rawID) }()
 	ready := false
-	err = s.withAccountLock(ctx, accountID, func() error {
-		due, err := s.apsCertificateRotationDue(ctx, accountID)
-		if err != nil || !due {
-			return err
-		}
-		account, err = s.apsAccount(ctx, accountID)
-		if err != nil {
-			return err
-		}
-		previous, err = repo.GetActiveDeviceGeneration(ctx, accountID)
-		if errors.Is(err, store.ErrNotFound) {
+	prepare := func(allowLegacyRecover bool) (bool, error) {
+		needsLegacyRecover := false
+		lockErr := s.withAccountLock(ctx, accountID, func() error {
+			due, err := s.apsCertificateRotationDue(ctx, accountID)
+			if err != nil || !due {
+				return err
+			}
+			account, err = s.apsAccount(ctx, accountID)
+			if err != nil {
+				return err
+			}
+			native, err = s.repo.GetNativeDevice(ctx, accountID)
+			if errors.Is(err, store.ErrNotFound) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if native.Provider != "sidecar_adi" {
+				return nil
+			}
+			if s.sidecar == nil && s.sidecarPool == nil {
+				return applenative.ErrSidecarNotConfigured
+			}
+			aps, err = s.repo.GetAppleAPSDevice(ctx, accountID)
+			if err != nil {
+				return err
+			}
+			previous, err = repo.GetActiveDeviceGeneration(ctx, accountID)
+			if errors.Is(err, store.ErrNotFound) {
+				if allowErr := s.certificateRotationAllowed(ctx, accountID); allowErr != nil {
+					return allowErr
+				}
+				expired := aps.Enabled && !aps.CertNotAfter.IsZero() && !aps.CertNotAfter.After(s.now())
+				if !expired {
+					return nil
+				}
+				if allowLegacyRecover && aps.DeviceRegistered && native.Provisioned {
+					needsLegacyRecover = true
+					return nil
+				}
+				return ErrAPSCertificateRecoveryRequired
+			}
+			if err != nil {
+				return err
+			}
+			if previous.Provider != "sidecar_adi" {
+				return nil
+			}
+			lease, err = s.certificateRotationLease(ctx, accountID, ownerEpoch)
+			if err != nil {
+				return err
+			}
+			if !aps.Enabled || previous.DeviceIDHash != native.DeviceIDHash {
+				return ErrAPSNotConfigured
+			}
+			identity, err = s.cipher.DecryptNativeDevice(accountID, native.DeviceCiphertext, accountAppleLoginID(account))
+			if err != nil {
+				return ErrAuthRequired
+			}
+			rawID, err = decodeDeviceID(identity.IdentifierB64)
+			if err != nil {
+				return err
+			}
+			if strings.TrimSpace(identity.SerialNumber) == "" {
+				return ErrAuthRequired
+			}
+			selected, err = s.accountSidecar(ctx, account, identity)
+			if err != nil {
+				return err
+			}
+			if selected == nil {
+				return applenative.ErrSidecarNotConfigured
+			}
+			mac, err = s.persistentDeviceMAC(ctx, accountID, identity)
+			if err != nil {
+				return err
+			}
+			sourceSession, err = s.repo.GetNativeSession(ctx, accountID)
+			sessionMissing = readinessMissing(err)
+			if err != nil && !sessionMissing {
+				return err
+			}
+			ready = true
 			return nil
-		}
-		if err != nil {
-			return err
-		}
-		native, err = s.repo.GetNativeDevice(ctx, accountID)
-		if errors.Is(err, store.ErrNotFound) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if native.Provider != "sidecar_adi" || previous.Provider != "sidecar_adi" {
-			return nil
-		}
-		lease, err = s.certificateRotationLease(ctx, accountID, ownerEpoch)
-		if err != nil {
-			return err
-		}
-		aps, err = s.repo.GetAppleAPSDevice(ctx, accountID)
-		if err != nil {
-			return err
-		}
-		if !aps.Enabled || native.Provider != "sidecar_adi" || previous.Provider != "sidecar_adi" || previous.DeviceIDHash != native.DeviceIDHash {
-			return ErrAPSNotConfigured
-		}
-		identity, err = s.cipher.DecryptNativeDevice(accountID, native.DeviceCiphertext, accountAppleLoginID(account))
-		if err != nil {
-			return ErrAuthRequired
-		}
-		rawID, err = decodeDeviceID(identity.IdentifierB64)
-		if err != nil {
-			return err
-		}
-		if strings.TrimSpace(identity.SerialNumber) == "" {
-			return ErrAuthRequired
-		}
-		selected, err = s.accountSidecar(ctx, account, identity)
-		if err != nil {
-			return err
-		}
-		if selected == nil {
-			return applenative.ErrSidecarNotConfigured
-		}
-		mac, err = s.persistentDeviceMAC(ctx, accountID, identity)
-		if err != nil {
-			return err
-		}
-		sourceSession, err = s.repo.GetNativeSession(ctx, accountID)
-		sessionMissing = readinessMissing(err)
-		if err != nil && !sessionMissing {
-			return err
-		}
-		ready = true
-		return nil
-	})
-	if err != nil || !ready {
+		})
+		return needsLegacyRecover, lockErr
+	}
+	needsLegacyRecover, err := prepare(true)
+	if err != nil {
 		return err
+	}
+	if needsLegacyRecover {
+		if _, err := s.certificateRotationLease(ctx, accountID, ownerEpoch); err != nil {
+			return err
+		}
+		migrated, migErr := s.migrateExpiredLegacySidecarGeneration(ctx, accountID)
+		if migErr != nil {
+			return migErr
+		}
+		if !migrated {
+			return ErrAPSCertificateRecoveryRequired
+		}
+		if _, err := prepare(false); err != nil {
+			return err
+		}
+	}
+	if !ready {
+		return nil
 	}
 	sameSession := func(readCtx context.Context) error {
 		current, err := s.repo.GetNativeSession(readCtx, accountID)
@@ -207,25 +268,33 @@ func (s *Service) rotateAPSCertificateWithCodePermit(ctx context.Context, accoun
 		return sameSession(readCtx)
 	}
 	// Wait for the old listener's final database write without holding the account lock.
+	s.apsMu.Lock()
+	existingWorker := s.apsWorkers[accountID]
+	wasRunning := existingWorker != nil && existingWorker.ctx.Err() == nil
+	s.apsMu.Unlock()
 	s.stopAPS(accountID, true)
-	if err := s.withAccountLock(ctx, accountID, func() error { return checkSources(ctx) }); err != nil {
-		return err
-	}
 	change := store.APSCertificateRotation{
 		Lease: lease, LoginID: accountAppleLoginID(account), ProxyRevision: proxyRevision(account),
 		PreviousGeneration: previous, PreviousAPSCiphertext: aps.Ciphertext, PreviousNativeCiphertext: native.DeviceCiphertext,
 	}
-	if _, err := s.certificateRotationLease(ctx, accountID, ownerEpoch); err != nil {
-		return err
-	}
-	// A failed response can still follow a successful sidecar mutation.
+	// 仅在真正准备调用 ProvisionAPS 变更远端/Sidecar 凭据后失败且未提交时才标记需恢复；
+	// 凭据尚未发生任何变更前的失败不应误标 recovery_required，并应尽量恢复原有 APS 监听。
 	committed := false
+	credentialsMutated := false
 	defer func() {
 		if rotationErr == nil || committed {
 			return
 		}
 		repairCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
+		if !credentialsMutated {
+			if wasRunning {
+				if _, leaseErr := s.certificateRotationLease(repairCtx, accountID, ownerEpoch); leaseErr == nil {
+					_, _ = s.ConnectAPS(repairCtx, accountID, 0)
+				}
+			}
+			return
+		}
 		markErr := s.withAccountLock(repairCtx, accountID, func() error {
 			if err := sameSession(repairCtx); err != nil {
 				return err
@@ -234,15 +303,28 @@ func (s *Service) rotateAPSCertificateWithCodePermit(ctx context.Context, accoun
 		})
 		rotationErr = errors.Join(ErrAPSCertificateRecoveryRequired, rotationErr, markErr)
 	}()
-	minted, err := selected.ProvisionAPS(ctx, rawID, identity.SerialNumber, applenative.ResolveDeviceHardwareProfile(identity))
-	if err != nil {
+	if err := s.withAccountLock(ctx, accountID, func() error { return checkSources(ctx) }); err != nil {
 		return err
 	}
+	if _, err := s.certificateRotationLease(ctx, accountID, ownerEpoch); err != nil {
+		return err
+	}
+	minted, err := selected.ProvisionAPSForceRenew(ctx, rawID, identity.SerialNumber, applenative.ResolveDeviceHardwareProfile(identity))
+	if err != nil {
+		if !errors.Is(err, applenative.ErrSidecarProfileUnchanged) {
+			credentialsMutated = true
+		}
+		return err
+	}
+	credentialsMutated = true
 	keyBytes := []byte(minted.PrivateKeyPEM)
 	defer clear(keyBytes)
 	credentials, err := applenative.ParseAPSCredentials([]byte(minted.CertificatePEM), keyBytes, s.now())
 	if err != nil {
 		return err
+	}
+	if !credentials.NotAfter().After(aps.CertNotAfter) || !credentials.NotAfter().After(s.now().Add(7*24*time.Hour)) {
+		return applenative.ErrAPSCredential
 	}
 	tokenHex := strings.ToLower(strings.TrimSpace(minted.PushTokenHex))
 	token, err := apsTokenFromHex(tokenHex)
@@ -307,17 +389,40 @@ func (s *Service) rotateAPSCertificateWithCodePermit(ctx context.Context, accoun
 	if err != nil {
 		return err
 	}
-	if _, err := s.certificateRotationLease(ctx, accountID, ownerEpoch); err != nil {
-		return err
-	}
-	if _, err := s.RegisterTrustedDevice(ctx, accountID, aps.DeviceName); err != nil {
-		return err
+	shouldReregister := aps.DeviceRegistered || aps.RotationReregisterPending
+	s.notifyRuntimePlanChanged(accountID)
+	if shouldReregister {
+		if _, err := s.certificateRotationLease(ctx, accountID, ownerEpoch); err != nil {
+			return err
+		}
+		if _, err := s.registerTrustedDeviceIfIntended(ctx, accountID, aps.DeviceName); err != nil {
+			if !errors.Is(err, store.ErrNativeAccountChanged) {
+				return err
+			}
+		}
 	}
 	if _, err := s.certificateRotationLease(ctx, accountID, ownerEpoch); err != nil {
 		return err
 	}
 	_, err = s.ConnectAPS(ctx, accountID, 0)
 	return err
+}
+
+func (s *Service) apsRotationReregisterPending(ctx context.Context, accountID int64) (bool, string, error) {
+	aps, err := s.repo.GetAppleAPSDevice(ctx, accountID)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, "", nil
+	}
+	if err != nil {
+		return false, "", err
+	}
+	if !aps.Enabled || !aps.RotationReregisterPending || aps.DeviceRegistered {
+		return false, "", nil
+	}
+	if aps.CertNotAfter.IsZero() || !aps.CertNotAfter.After(s.now().Add(7*24*time.Hour)) {
+		return false, "", nil
+	}
+	return true, aps.DeviceName, nil
 }
 
 func (s *Service) apsCertificateRotationDue(ctx context.Context, accountID int64) (bool, error) {

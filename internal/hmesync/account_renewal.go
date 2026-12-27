@@ -57,6 +57,10 @@ func standbyHealJitter(base, spread time.Duration) time.Duration {
 }
 
 func (s *Service) accountEligibleForBackgroundWebRenewal(ctx context.Context, id int64) (bool, error) {
+	return s.backgroundRenewalAllowed(ctx, id, domain.AutoLoginChannelICloudWeb)
+}
+
+func (s *Service) backgroundRenewalAllowed(ctx context.Context, id int64, channel string) (bool, error) {
 	if s.isPanicStopActive(ctx) {
 		return false, nil
 	}
@@ -70,18 +74,21 @@ func (s *Service) accountEligibleForBackgroundWebRenewal(ctx context.Context, id
 	if s.isAccountRiskFrozen(ctx, id) {
 		return false, nil
 	}
-	receiveMode := domain.NormalizeReceiveMode(account.ReceiveMode)
-	if receiveMode == domain.ReceiveModeWebmail {
+	if webmailReceiveChannel(account, channel) {
 		return true, nil
 	}
-	native, err := s.nativeAccountSupersedesWebSession(ctx, id)
-	if err != nil {
-		return false, err
+	// Web-only management accounts retain their configured renewal policy.
+	if channel == domain.AutoLoginChannelAppleAccount && domain.NormalizeReceiveMode(account.ReceiveMode) != domain.ReceiveModeNative {
+		native, err := s.nativeAccountSupersedesWebSession(ctx, id)
+		if err != nil {
+			return false, err
+		}
+		if !native && !s.isSilentOnDemandWebOnlyAccountByID(ctx, id) {
+			return true, nil
+		}
 	}
-	if native || receiveMode == domain.ReceiveModeNative {
-		return s.accountChannelDemanded(ctx, id)
-	}
-	return true, nil
+	demand, err := s.accountChannelDemandedAt(ctx, id, channel)
+	return demand != nil, err
 }
 
 func (s *Service) lastAppleAccountConfirmation(ctx context.Context, id int64) *time.Time {
@@ -104,40 +111,8 @@ func (s *Service) lastAppleAccountConfirmation(ctx context.Context, id int64) *t
 	return latestTimePtr(rowValidated, refreshedAt, authenticatedAt)
 }
 
-// accountEligibleForBackgroundAccountRenewal gates periodic background
-// apple_account (idmsa.apple.com) refreshes. When an account already holds a
-// healthy native device session, background renewal is deferred onto a
-// stretched, jittered Native-First interval unless an unsatisfied explicit
-// demand is pending.
 func (s *Service) accountEligibleForBackgroundAccountRenewal(ctx context.Context, id int64) (bool, error) {
-	eligible, err := s.accountEligibleForBackgroundWebRenewal(ctx, id)
-	if err != nil || !eligible {
-		return eligible, err
-	}
-	nativeHealthy, err := s.hasHealthyNativeSession(ctx, id)
-	if err != nil {
-		return false, err
-	}
-	if !nativeHealthy {
-		if s.isSilentOnDemandWebOnlyAccountByID(ctx, id) {
-			return false, nil
-		}
-		return true, nil
-	}
-	lastConfirmed := s.lastAppleAccountConfirmation(ctx, id)
-	if demandedAt, demErr := s.accountChannelDemandedAt(ctx, id, domain.AutoLoginChannelAppleAccount); demErr == nil && demandedAt != nil {
-		if lastConfirmed == nil || demandedAt.After(*lastConfirmed) {
-			return true, nil
-		}
-	}
-	if lastConfirmed == nil {
-		return false, nil
-	}
-	interval := effectiveNativeFirstAccountWebRenewalInterval(id, lastConfirmed)
-	if s.now().Before(lastConfirmed.Add(interval)) {
-		return false, nil
-	}
-	return true, nil
+	return s.backgroundRenewalAllowed(ctx, id, domain.AutoLoginChannelAppleAccount)
 }
 
 func (s *Service) accountChannelDemandedAt(ctx context.Context, accountID int64, channel string) (*time.Time, error) {
@@ -159,7 +134,7 @@ func (s *Service) accountChannelDemandedAt(ctx context.Context, accountID int64,
 	if err != nil {
 		return nil, err
 	}
-	if state.ConfigRevision != config.Revision {
+	if !s.channelDemandPending(ctx, config, channel, state, nil) {
 		return nil, nil
 	}
 	return state.DemandedAt, nil
@@ -179,6 +154,10 @@ func (s *Service) icloudWebKeepAliveDue(ctx context.Context, id int64) (bool, er
 	}
 	if !row.Authenticated {
 		return false, nil
+	}
+	if domain.NormalizeReceiveMode(account.ReceiveMode) != domain.ReceiveModeWebmail {
+		demandedAt, err := s.accountChannelDemandedAt(ctx, id, domain.AutoLoginChannelICloudWeb)
+		return demandedAt != nil, err
 	}
 	keepAliveInterval := s.effectiveICloudWebKeepAliveInterval(ctx, account, row.LastValidatedAt)
 	if row.LastValidatedAt != nil && row.LastValidatedAt.After(s.now().Add(-keepAliveInterval)) {
@@ -277,21 +256,40 @@ func (s *Service) runAccountSessionRenewal(ctx context.Context, logger *slog.Log
 		}
 		active[id] = true
 		workers.Add(1)
-		go func() {
+		go func(accountID int64) {
 			defer workers.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					if logger != nil {
+						logger.Error("Apple Account 保活协程异常恢复", "account_id", accountID, "operation", "apple_account_session_keepalive", "panic", r)
+					} else {
+						slog.Error("account_renewal_worker_panic", "account_id", accountID, "channel", "apple_account", "panic", r)
+					}
+				}
+			}()
+			defer func() {
+				select {
+				case completed <- accountID:
+				case <-ctx.Done():
+				}
+			}()
+			defer func() { <-sem }()
+			defer release()
 			callCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
-			err := s.keepAliveAccountSession(callCtx, id, true, logger)
-			cancel()
-			release()
-			<-sem
+			defer cancel()
+			// A queued refresh can outlive its demand. Never run login recovery
+			// from a timer when the management cookie expires.
+			if eligible, _ := s.accountEligibleForBackgroundAccountRenewal(callCtx, accountID); !eligible {
+				return
+			}
+			err, rejected, _ := s.keepAliveAccountSessionAttempt(callCtx, accountID, true, logger)
+			if rejected {
+				return
+			}
 			if err != nil && ctx.Err() == nil {
-				logAccountRenewalError(logger, id, err)
+				logAccountRenewalError(logger, accountID, err)
 			}
-			select {
-			case completed <- id:
-			case <-ctx.Done():
-			}
-		}()
+		}(id)
 		return 0
 	}
 	startWebKeepAlive := func(id int64) bool {
@@ -311,21 +309,32 @@ func (s *Service) runAccountSessionRenewal(ctx context.Context, logger *slog.Log
 		}
 		webActive[id] = true
 		workers.Add(1)
-		go func() {
+		go func(accountID int64) {
 			defer workers.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					if logger != nil {
+						logger.Error("iCloud Web 保活协程异常恢复", "account_id", accountID, "operation", "icloud_web_session_keepalive", "panic", r)
+					} else {
+						slog.Error("account_renewal_worker_panic", "account_id", accountID, "channel", "icloud_web", "panic", r)
+					}
+				}
+			}()
+			defer func() {
+				select {
+				case webCompleted <- accountID:
+				case <-ctx.Done():
+				}
+			}()
+			defer func() { <-sem }()
+			defer release()
 			callCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			err := s.keepAliveICloudWebSession(callCtx, id, logger)
-			cancel()
-			release()
-			<-sem
+			defer cancel()
+			err := s.keepAliveICloudWebSession(callCtx, accountID, logger)
 			if err != nil && ctx.Err() == nil && logger != nil {
-				logger.Warn("iCloud Web 会话保活暂未完成", "account_id", id, "operation", "icloud_web_session_keepalive", "error_code", Code(mapAppleError(err, false)))
+				logger.Warn("iCloud Web 会话保活暂未完成", "account_id", accountID, "operation", "icloud_web_session_keepalive", "error_code", Code(mapAppleError(err, false)))
 			}
-			select {
-			case webCompleted <- id:
-			case <-ctx.Done():
-			}
-		}()
+		}(id)
 		return true
 	}
 	runWebKeepAlive := func() {
@@ -628,14 +637,13 @@ func (s *Service) keepAliveICloudWebSession(ctx context.Context, id int64, logge
 		}
 		return nil
 	}
-	if manual {
-		if err := s.checkAntiBanGuard(ctx, account, false); err != nil {
-			return err
-		}
-	} else {
+	if !manual {
 		if eligible, eligErr := s.accountEligibleForBackgroundWebRenewal(ctx, id); eligErr != nil || !eligible {
 			return eligErr
 		}
+	}
+	if err := s.checkAntiBanGuard(ctx, account, false); err != nil {
+		return err
 	}
 	generation := s.automaticAuthGeneration(id)
 	record, session, err := s.loadSession(ctx, id)
@@ -710,13 +718,9 @@ func (s *Service) keepAliveICloudWebSession(ctx context.Context, id int64, logge
 		return persistErr
 	}
 	if expired {
-		if repo, ok := s.repo.(automaticLoginRepository); ok && !manual {
-			if eligible, eligErr := s.accountEligibleForBackgroundWebRenewal(persistCtx, id); eligErr == nil && eligible {
-				if cfg, cfgErr := repo.GetAccountAutoLoginConfig(persistCtx, id); cfgErr == nil && s.standbyWebAutoHealEligible(persistCtx, account, cfg) {
-					s.markAutomaticChannelDemandedOnExpiry(persistCtx, id, domain.AutoLoginChannelICloudWeb)
-					notifyAutoLogin = true
-				}
-			}
+		if !manual {
+			notifyAutoLogin = webmailReceiveChannel(account, domain.AutoLoginChannelICloudWeb)
+			return nil
 		}
 		return wrapError(CodeSessionExpired, ErrSessionExpired, valErr)
 	}
@@ -735,7 +739,7 @@ func (s *Service) healStandbyWebAccount(ctx context.Context, id int64, logger *s
 		return
 	}
 	account, err := s.repo.GetAccount(ctx, id)
-	if err != nil || !account.Enabled || s.isAccountRiskFrozen(ctx, id) {
+	if err != nil || !webmailReceiveChannel(account, domain.AutoLoginChannelICloudWeb) || !account.Enabled || s.isAccountRiskFrozen(ctx, id) {
 		return
 	}
 	if eligible, eligErr := s.accountEligibleForBackgroundWebRenewal(ctx, id); eligErr != nil || !eligible {
@@ -746,74 +750,23 @@ func (s *Service) healStandbyWebAccount(ctx context.Context, id int64, logger *s
 		return
 	}
 	now := s.now()
-	nativeHealthy, _ := s.hasHealthyNativeSession(ctx, id)
-	silentOnDemandWebOnly := !nativeHealthy && s.isSilentOnDemandWebOnlyAccount(ctx, account, config)
-	needDemand := make([]string, 0, 2)
-	for _, channel := range []string{domain.AutoLoginChannelAppleAccount, domain.AutoLoginChannelICloudWeb} {
-		if ctx.Err() != nil {
-			return
-		}
-		if channel == domain.AutoLoginChannelAppleAccount && silentOnDemandWebOnly {
-			continue
-		}
-		state, stateErr := repo.GetAccountAutoLoginState(ctx, id, channel)
-		if stateErr != nil && !errors.Is(stateErr, store.ErrNotFound) {
-			continue
-		}
-		if stateErr == nil && state.ConfigRevision == config.Revision {
-			if isTerminalAutoLoginAction(state) || state.Status == "logging_in" || state.Status == "waiting_code" {
-				continue
-			}
-			if state.NextAttemptAt != nil && state.NextAttemptAt.After(now) {
-				continue
-			}
-		}
-		unauth, _, lastConfirmed, checkErr := s.standbyWebChannelNeedsHeal(ctx, id, channel, standbyICloudWebKeepAliveInterval)
-		if checkErr != nil {
-			continue
-		}
-		threshold := s.effectiveStandbyWebRefreshInterval(ctx, id, channel, lastConfirmed)
-		stale := lastConfirmed == nil || !now.Before(lastConfirmed.Add(threshold))
-		if !unauth {
-			if channel == domain.AutoLoginChannelICloudWeb {
-				if stale {
-					_ = s.keepAliveICloudWebSession(ctx, id, logger)
-				}
-			} else if stale {
-				_ = s.keepAliveAccountSession(ctx, id, false, logger)
-			} else if lastConfirmed != nil {
-				s.markWebCapabilityReady(ctx, id, LocalCodePurposeAccountWeb, *lastConfirmed)
-			}
-			continue
-		}
-		if nativeHealthy && domain.NormalizeReceiveMode(account.ReceiveMode) != domain.ReceiveModeWebmail {
-			if demanded, demErr := s.automaticChannelDemanded(ctx, config, channel); demErr != nil || !demanded {
-				continue
-			}
-		}
-		needDemand = append(needDemand, channel)
-	}
-	if len(needDemand) == 0 {
+	const channel = domain.AutoLoginChannelICloudWeb
+	state, err := repo.GetAccountAutoLoginState(ctx, id, channel)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return
 	}
-	woke := false
-	_ = s.WithAutoLoginSettingsLock(ctx, id, func() error {
-		current, cfgErr := repo.GetAccountAutoLoginConfig(ctx, id)
-		if cfgErr != nil || !current.Enabled || current.Revision != config.Revision {
-			return cfgErr
-		}
-		for _, ch := range needDemand {
-			if s.saveAutomaticChannelDemand(ctx, current, ch, false) {
-				woke = true
-			}
-		}
-		return nil
-	})
-	if woke {
+	if state.ConfigRevision == config.Revision && (isTerminalAutoLoginAction(state) || state.Status == "logging_in" ||
+		state.Status == "waiting_code" || state.NextAttemptAt != nil && state.NextAttemptAt.After(now)) {
+		return
+	}
+	unauth, _, last, err := s.standbyWebChannelNeedsHeal(ctx, id, channel, standbyICloudWebKeepAliveInterval)
+	if err != nil || ctx.Err() != nil {
+		return
+	}
+	if unauth {
 		s.NotifyAutomaticLogin(id)
-		if logger != nil {
-			logger.Info("已触发网页冷备通道静默自愈", "account_id", id, "operation", "standby_web_heal", "channels", needDemand)
-		}
+	} else if last == nil || !now.Before(last.Add(s.effectiveStandbyWebRefreshInterval(ctx, id, channel, last))) {
+		_ = s.keepAliveICloudWebSession(ctx, id, logger)
 	}
 }
 

@@ -275,7 +275,6 @@ const { openCommunityDialog } = useCommunityDialog();
 const community = getCommunityConfig();
 const communityIntegrityBroken = ref(false);
 let stopCommunityGuard = null;
-let stopDesktopSidebarGuard = null;
 const drawerOpen = ref(false);
 const commandPaletteOpen = ref(false);
 const topbarEl = ref(null);
@@ -553,21 +552,22 @@ onMounted(() => {
     topbarResizeObserver.observe(topbarEl.value);
   }
   stopCommunityGuard = installCommunityDomGuard({
-    selectors: ['[data-community-anchor="topbar"]', '[data-community-anchor="sidebar"]'],
+    observeRoots: [() => topbarEl.value, "aside.admin-sidebar"],
+    rules: [
+      { selectors: ['[data-community-anchor="topbar"]', '[data-community-anchor="sidebar"]'] },
+      {
+        selectors: ['aside.admin-sidebar [data-community-anchor="sidebar"]'],
+        expectedHrefs: [community.qq.url, community.telegram.url],
+        shouldEnforce: () => typeof window !== "undefined" && window.innerWidth >= 1025,
+      },
+    ],
+    initialDelayMs: 1000,
+    intervalMs: 15_000,
     onViolation: () => {
       communityIntegrityBroken.value = true;
     },
-  });
-  stopDesktopSidebarGuard = installCommunityDomGuard({
-    selectors: ['aside.admin-sidebar [data-community-anchor="sidebar"]'],
-    expectedHrefs: [community.qq.url, community.telegram.url],
-    initialDelayMs: 1200,
-    intervalMs: 15_000,
-    onViolation: () => {
-      // 仅桌面端（侧边栏常驻宽度 >= 1025px）要求侧边栏双群链接完整可见
-      if (typeof window !== "undefined" && window.innerWidth >= 1025) {
-        communityIntegrityBroken.value = true;
-      }
+    onRestore: () => {
+      communityIntegrityBroken.value = false;
     },
   });
 });
@@ -575,8 +575,6 @@ onMounted(() => {
 onBeforeUnmount(() => {
   stopCommunityGuard?.();
   stopCommunityGuard = null;
-  stopDesktopSidebarGuard?.();
-  stopDesktopSidebarGuard = null;
   unsubStreamSignal();
   unsubApprovalChanged();
   unsubSwrRevalidate();

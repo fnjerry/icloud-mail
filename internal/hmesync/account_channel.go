@@ -49,14 +49,16 @@ type accountAliasReader interface {
 }
 
 type accountAuthChallenge struct {
-	id        string
-	owner     int64
-	identity  accountIdentity
-	proxy     *domain.AccountProxyConfig
-	session   apple.AccountSession
-	expires   time.Time
-	attempts  int
-	localCode bool
+	id                  string
+	owner               int64
+	identity            accountIdentity
+	proxy               *domain.AccountProxyConfig
+	session             apple.AccountSession
+	expires             time.Time
+	attempts            int
+	localCode           bool
+	lastCodeRequestedAt time.Time
+	codeRequestCount    int
 }
 
 func newChallengeID() (string, error) {
@@ -96,6 +98,41 @@ func accountSessionInfo(session *apple.AccountSession) SessionInfo {
 	return info
 }
 
+const accountRootSessionLifetime = 8 * time.Hour
+
+// accountRootSessionRefreshable reports whether the saved apple_account session
+// still carries a root credential (non-expired cookies or session token) that
+// can renew the short-lived (~15m) caw-at access token via RefreshAccountSession
+// without triggering a full SRP + 2FA login.
+func accountRootSessionRefreshable(session *apple.AccountSession, now time.Time) bool {
+	if session == nil || session.RefreshRejected || strings.TrimSpace(session.APIKey) == "" || strings.TrimSpace(session.SCNT) == "" {
+		return false
+	}
+	hasRootCredential := strings.TrimSpace(session.SessionToken) != ""
+	if !hasRootCredential && len(session.Cookies) > 0 {
+		for _, cookie := range session.Cookies {
+			if strings.TrimSpace(cookie.Name) == "" || strings.TrimSpace(cookie.Value) == "" {
+				continue
+			}
+			if cookie.Expires.IsZero() || cookie.Expires.After(now) {
+				hasRootCredential = true
+				break
+			}
+		}
+	}
+	if !hasRootCredential {
+		return false
+	}
+	anchor := session.RefreshedAt
+	if anchor.IsZero() {
+		anchor = session.AuthenticatedAt
+	}
+	if anchor.IsZero() {
+		return false
+	}
+	return now.Before(anchor.Add(accountRootSessionLifetime))
+}
+
 func (s *Service) GetAccountSession(ctx context.Context, id int64) (SessionInfo, error) {
 	session, err := s.readAccountManagementSession(ctx, id)
 	if errors.Is(err, store.ErrNotFound) {
@@ -104,14 +141,24 @@ func (s *Service) GetAccountSession(ctx context.Context, id int64) (SessionInfo,
 	if err != nil {
 		return SessionInfo{}, err
 	}
+	now := s.now()
 	info := accountSessionInfo(session)
 	if _, directory := s.client.(accountDirectoryLister); directory && session.SCNT == "" {
 		info.Status, info.Health = StatusExpired, "login_required"
 	}
-	if session.RefreshRejected || info.ExpiresAt != nil && !info.ExpiresAt.IsZero() && !info.ExpiresAt.After(s.now()) {
+	if session.RefreshRejected {
 		info.Status = StatusExpired
 		if info.Health != "retry_wait" {
 			info.Health = "login_required"
+		}
+	} else if info.ExpiresAt != nil && !info.ExpiresAt.IsZero() && !info.ExpiresAt.After(now) {
+		// 短生命周期 caw-at（约 15 分钟）到期但根会话凭证仍有效时，保留可免密刷新态，
+		// 仅当根会话凭证缺失或已超出根会话周期才判为 StatusExpired。
+		if !accountRootSessionRefreshable(session, now) {
+			info.Status = StatusExpired
+			if info.Health != "retry_wait" {
+				info.Health = "login_required"
+			}
 		}
 	}
 	return info, nil
@@ -119,18 +166,12 @@ func (s *Service) GetAccountSession(ctx context.Context, id int64) (SessionInfo,
 
 func accountCreationSessionUsable(session *apple.AccountSession, now time.Time) bool {
 	return session != nil && session.APIKey != "" && !session.RefreshRejected &&
-		(session.ExpiresAt.IsZero() || session.ExpiresAt.After(now))
+		(session.ExpiresAt.IsZero() || session.ExpiresAt.After(now) || accountRootSessionRefreshable(session, now))
 }
 
 // Scheduler availability reads local native or browser session material.
 func (s *Service) CreationChannelAvailability(ctx context.Context, id int64) (domain.CreationChannelAvailability, error) {
 	return s.creationChannelAvailability(ctx, id, false)
-}
-
-// Manual verification ignores the automatic cooldown on the Apple-account
-// channel; only real session usability decides availability.
-func (s *Service) ManualCreationChannelAvailability(ctx context.Context, id int64) (domain.CreationChannelAvailability, error) {
-	return s.creationChannelAvailability(ctx, id, true)
 }
 
 func (s *Service) creationChannelAvailability(ctx context.Context, id int64, manual bool) (domain.CreationChannelAvailability, error) {
@@ -209,45 +250,8 @@ func (s *Service) KeepAliveWebSessionsManual(ctx context.Context, id int64) Manu
 	return result
 }
 
-func (s *Service) wakeNativeAssistedWebChannels(ctx context.Context, id int64) {
-	s.prepareWebChannelsDemand(ctx, id, false, true)
-}
-
 func automaticSessionReady(info SessionInfo, region string) bool {
 	return info.Status == StatusAuthenticated && (info.Region == "" || region == "" || strings.EqualFold(info.Region, region))
-}
-
-func (s *Service) prepareWebChannelsDemand(ctx context.Context, id int64, manualForce, notify bool) (needAccount, needWeb bool) {
-	repo, ok := s.repo.(automaticLoginRepository)
-	if !ok {
-		return
-	}
-	woke := false
-	_ = s.WithAutoLoginSettingsLock(ctx, id, func() error {
-		config, err := repo.GetAccountAutoLoginConfig(ctx, id)
-		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			return err
-		}
-		for _, ch := range []string{domain.AutoLoginChannelAppleAccount, domain.AutoLoginChannelICloudWeb} {
-			info, infoErr := s.automaticChannelSession(ctx, id, ch)
-			if infoErr == nil && automaticSessionReady(info, config.Region) {
-				continue
-			}
-			if ch == domain.AutoLoginChannelAppleAccount {
-				needAccount = true
-			} else {
-				needWeb = true
-			}
-			if config.Enabled && s.saveAutomaticChannelDemand(ctx, config, ch, manualForce) {
-				woke = true
-			}
-		}
-		return nil
-	})
-	if notify && woke {
-		s.NotifyAutomaticLogin(id)
-	}
-	return needAccount, needWeb
 }
 
 func (s *Service) keepAliveAccountSession(ctx context.Context, id int64, onlyDue bool, logger *slog.Logger) error {
@@ -417,6 +421,7 @@ func (s *Service) StartAccountAuth(ctx context.Context, owner, id int64, appleID
 }
 
 func (s *Service) StartAccountAuthWithOptions(ctx context.Context, owner, id int64, appleID, password string, region apple.Region, useLocalDeviceCode bool) (AuthResult, error) {
+	defer s.beginForegroundAuth()()
 	var result AuthResult
 	err := s.withCodePermit(ctx, id, func(ctx context.Context) error {
 		var (
@@ -561,6 +566,7 @@ func (s *Service) VerifyAccountAuthWithMethod(ctx context.Context, owner, id int
 }
 
 func (s *Service) verifyAccountAuth(ctx context.Context, owner, id int64, challengeID, code, method string, phoneID int64) (AuthResult, error) {
+	defer s.beginForegroundAuth()()
 	var result AuthResult
 	err := s.withCodePermit(ctx, id, func(ctx context.Context) error {
 		var err error
@@ -693,10 +699,6 @@ func (s *Service) ClearAccountAuth(ctx context.Context, id int64) error {
 
 // Called under the account operation lock. Channel limits are independent;
 // an uncertain result or a returned candidate never triggers another create.
-func (s *Service) createRemoteAliasWithChannel(ctx context.Context, id int64, web apple.Session, legacy AutoAliasClient, channel string) (apple.Alias, apple.Session, error) {
-	return s.createRemoteAliasWithMode(ctx, id, web, legacy, channel, false)
-}
-
 func (s *Service) createRemoteAliasWithMode(ctx context.Context, id int64, web apple.Session, legacy AutoAliasClient, channel string, probe bool) (apple.Alias, apple.Session, error) {
 	return s.createRemoteAliasWithModeContext(ctx, ctx, id, web, legacy, channel, probe)
 }

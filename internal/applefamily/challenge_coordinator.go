@@ -33,9 +33,13 @@ type challengeRepository interface {
 }
 
 type localSignInWindow struct {
-	expiresAt     time.Time
-	ended         bool
-	claimedAPSTxn string
+	seq             uint64
+	createdAt       time.Time
+	expiresAt       time.Time
+	ended           bool
+	claimedAPSTxn   string
+	expectedADSID   string
+	expectedContext string
 }
 
 type challengeCoordinator struct {
@@ -50,6 +54,7 @@ type challengeCoordinator struct {
 	webCode               func(context.Context, int64, int64, string, string, string, int) (any, error)
 	handlers              map[string]challengeHandler
 	signInWindows         map[int64]map[string]*localSignInWindow
+	nextWindowSeq         uint64
 	compensatedLocalAuths map[string]string
 }
 
@@ -177,13 +182,20 @@ func pruneSignInWindowsLocked(windows map[string]*localSignInWindow, now time.Ti
 // for automatic local approval while the sign-in request is still executing.
 // Each challenge ID may claim one transaction while its window is open.
 func (s *Service) BeginLocalSignInWindow(accountID int64, challengeID ...string) func() {
-	if s == nil || s.coordinator == nil || accountID < 1 {
-		return func() {}
-	}
 	var windowID string
 	if len(challengeID) > 0 {
 		windowID = strings.TrimSpace(challengeID[0])
 	}
+	return s.BeginLocalSignInWindowWithContext(accountID, windowID, "", "")
+}
+
+// BeginLocalSignInWindowWithContext registers a local sign-in window optionally
+// bound to an expected ADSID and/or transaction context for deterministic matching.
+func (s *Service) BeginLocalSignInWindowWithContext(accountID int64, windowID, expectedADSID, expectedContext string) func() {
+	if s == nil || s.coordinator == nil || accountID < 1 {
+		return func() {}
+	}
+	windowID = strings.TrimSpace(windowID)
 	if windowID == "" {
 		var raw [12]byte
 		_, _ = rand.Read(raw[:])
@@ -191,7 +203,12 @@ func (s *Service) BeginLocalSignInWindow(accountID int64, challengeID ...string)
 	}
 	now := s.now()
 	expires := now.Add(90 * time.Second)
-	window := &localSignInWindow{expiresAt: expires}
+	window := &localSignInWindow{
+		createdAt:       now,
+		expiresAt:       expires,
+		expectedADSID:   strings.TrimSpace(expectedADSID),
+		expectedContext: strings.TrimSpace(expectedContext),
+	}
 	c := s.coordinator
 	c.mu.Lock()
 	if !c.closed {
@@ -208,6 +225,8 @@ func (s *Service) BeginLocalSignInWindow(accountID int64, challengeID ...string)
 			c.mu.Unlock()
 			return func() {}
 		}
+		c.nextWindowSeq++
+		window.seq = c.nextWindowSeq
 		// Replacing an unused window makes its previous end callback harmless.
 		windows[windowID] = window
 	}
@@ -237,15 +256,16 @@ func (s *Service) BeginLocalSignInWindow(accountID int64, challengeID ...string)
 	}
 }
 
-// Called under apsMu after worker, queue and transaction checks.
-func (s *Service) claimLocalSignInApproval(accountID int64, upstreamTxn string) (challengeID string, duplicate bool) {
+func (s *Service) claimLocalSignInApprovalForNotice(accountID int64, notice applenative.APSNotice) (challengeID string, duplicate bool) {
 	if s == nil || s.coordinator == nil || accountID < 1 {
 		return "", false
 	}
-	upstreamTxn = strings.TrimSpace(upstreamTxn)
+	upstreamTxn := strings.TrimSpace(notice.Transaction)
 	if upstreamTxn == "" {
 		return "", false
 	}
+	noticeADSID := strings.TrimSpace(notice.ADSID)
+	noticePrev := strings.TrimSpace(notice.Previous)
 	c := s.coordinator
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -261,13 +281,51 @@ func (s *Service) claimLocalSignInApproval(accountID int64, upstreamTxn string) 
 			return "", true
 		}
 	}
+	type windowCandidate struct {
+		id         string
+		win        *localSignInWindow
+		exactMatch bool
+	}
+	activeCount := 0
+	var compatible []windowCandidate
+	var exactMatches []windowCandidate
 	for id, win := range windows {
-		if !win.ended && win.claimedAPSTxn == "" && now.Before(win.expiresAt) {
-			win.claimedAPSTxn = upstreamTxn
-			return id, false
+		if win.ended || win.claimedAPSTxn != "" || !now.Before(win.expiresAt) {
+			continue
+		}
+		activeCount++
+		if win.expectedADSID != "" {
+			if noticeADSID == "" || !strings.EqualFold(win.expectedADSID, noticeADSID) {
+				continue
+			}
+		}
+		exact := false
+		if win.expectedContext != "" {
+			if win.expectedContext != upstreamTxn && (noticePrev == "" || win.expectedContext != noticePrev) {
+				continue
+			}
+			exact = true
+		}
+		cand := windowCandidate{id: id, win: win, exactMatch: exact}
+		compatible = append(compatible, cand)
+		if exact {
+			exactMatches = append(exactMatches, cand)
 		}
 	}
-	return "", false
+	// 按最新创建序确定性收敛；并发多窗口无法通过事务上下文唯一归属时拒绝盲目自动批准，退回人工确认。
+	if len(exactMatches) == 1 {
+		exactMatches[0].win.claimedAPSTxn = upstreamTxn
+		return exactMatches[0].id, false
+	}
+	if len(exactMatches) > 1 {
+		return "", false
+	}
+	if activeCount != 1 || len(compatible) != 1 {
+		return "", false
+	}
+	chosen := compatible[0]
+	chosen.win.claimedAPSTxn = upstreamTxn
+	return chosen.id, false
 }
 
 func (s *Service) claimLocalAuthCompensation(localChallengeID, apsHandle string) bool {
@@ -572,8 +630,15 @@ func (s *Service) registeredChallenge(ctx context.Context, id string, adminID in
 
 // RecordSubmittedCode keeps only a short-lived keyed digest, including manual codes.
 func (s *Service) RecordSubmittedCode(ctx context.Context, accountID int64, code string) error {
+	_, err := s.ReserveSubmittedCode(ctx, accountID, code)
+	return err
+}
+
+// ReserveSubmittedCode atomically checks and records a verification code within
+// the replay window, returning used=true when the same code was already submitted.
+func (s *Service) ReserveSubmittedCode(ctx context.Context, accountID int64, code string) (bool, error) {
 	if !validChallengeCode(code) {
-		return applenative.ErrVerificationCode
+		return false, applenative.ErrVerificationCode
 	}
 	generation := 0
 	if repo, ok := s.repo.(interface {
@@ -585,12 +650,11 @@ func (s *Service) RecordSubmittedCode(ctx context.Context, accountID int64, code
 			row, err = repo.GetLatestDeviceGeneration(ctx, accountID)
 		}
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			return err
+			return false, err
 		}
 		generation = row.GenerationNo
 	}
-	_, err := s.reserveCode(accountID, generation, code)
-	return err
+	return s.reserveCode(accountID, generation, code)
 }
 
 func (s *Service) reserveCode(accountID int64, generation int, code string) (bool, error) {
@@ -936,7 +1000,11 @@ type ChallengeSubmit struct {
 
 func (s *Service) SubmitChallenge(ctx context.Context, id string, adminID int64, input ChallengeSubmit) (any, error) {
 	if repo, ok := s.repo.(challengeRepository); ok {
-		if row, err := repo.GetAuthChallenge(ctx, id); err == nil && row.Purpose == "family_member_add" {
+		row, err := repo.GetAuthChallenge(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if row.Purpose == "family_member_add" {
 			organizerID := s.memberAddOrganizer(row.AccountID, adminID, id)
 			if organizerID == 0 {
 				return nil, ErrChallengeExpired
@@ -954,8 +1022,12 @@ func (s *Service) SubmitChallenge(ctx context.Context, id string, adminID int64,
 }
 
 func (s *Service) submitChallengeWithCodePermit(ctx context.Context, id string, adminID int64, input ChallengeSubmit) (any, error) {
+	accountID, err := challengeAccountID(s, ctx, id)
+	if err != nil {
+		return nil, err
+	}
 	var result any
-	err := s.WithCodePermit(ctx, challengeAccountID(s, ctx, id), func(ctx context.Context) error {
+	err = s.WithCodePermit(ctx, accountID, func(ctx context.Context) error {
 		row, summary, err := s.registeredChallenge(ctx, id, adminID)
 		if err != nil {
 			return err
@@ -1044,7 +1116,7 @@ func (s *Service) submitChallengeWithCodePermit(ctx context.Context, id string, 
 			if input.Method != "" {
 				method, phone = &input.Method, &input.PhoneID
 			}
-			result, err = s.verifyStoreSessionWithMethod(ctx, row.AccountID, row.InitiatorAdminID, id, []byte(input.Code), method, phone)
+			result, err = s.verifyStoreSessionWithMethod(ctx, row.AccountID, row.InitiatorAdminID, id, []byte(input.Code), method, phone, input.UseLocalDeviceCode)
 		case "family_member_add":
 			organizerID := s.memberAddOrganizer(row.AccountID, row.InitiatorAdminID, id)
 			if organizerID == 0 {
@@ -1085,13 +1157,19 @@ func (s *Service) submitChallengeWithCodePermit(ctx context.Context, id string, 
 	return result, err
 }
 
-func challengeAccountID(s *Service, ctx context.Context, id string) int64 {
-	if repo, ok := s.repo.(challengeRepository); ok {
-		if row, err := repo.GetAuthChallenge(ctx, id); err == nil {
-			return row.AccountID
-		}
+func challengeAccountID(s *Service, ctx context.Context, id string) (int64, error) {
+	repo, ok := s.repo.(challengeRepository)
+	if !ok {
+		return 0, ErrChallengeExpired
 	}
-	return 0
+	row, err := repo.GetAuthChallenge(ctx, id)
+	if err != nil {
+		return 0, err
+	}
+	if row.AccountID <= 0 {
+		return 0, ErrChallengeExpired
+	}
+	return row.AccountID, nil
 }
 
 func (s *Service) DecideChallenge(ctx context.Context, id string, adminID int64, approve bool) (any, error) {

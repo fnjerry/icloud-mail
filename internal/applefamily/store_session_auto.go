@@ -89,10 +89,6 @@ type storeMaintenanceError struct {
 func (e *storeMaintenanceError) Error() string { return e.Code }
 func (e *storeMaintenanceError) Unwrap() error { return e.cause }
 
-func savedStoreFailure(job store.AccountJob) *storeMaintenanceError {
-	return savedStoreFailureAt(job, time.Time{})
-}
-
 func savedStoreFailureAt(job store.AccountJob, now time.Time) *storeMaintenanceError {
 	var failure store.StoreMaintenanceFailure
 	if json.Unmarshal([]byte(job.ResultJSON), &failure) != nil || failure.Code == "" {
@@ -144,10 +140,6 @@ func storeTransportBackoff(failures int) time.Duration {
 		return delays[0]
 	}
 	return delays[min(failures-1, len(delays)-1)]
-}
-
-func storeTransportConvergeOffset(accountID int64) time.Duration {
-	return 15*time.Second + time.Duration((uint64(max(accountID, 0))*37)%106)*time.Second
 }
 
 func storeMaintenanceTransient(err error) bool {
@@ -237,12 +229,15 @@ func (s *Service) MaintainStoreSession(ctx context.Context, accountID int64) err
 }
 
 func (s *Service) hasSavedStorePassword(ctx context.Context, account domain.Account) bool {
+	if !account.Enabled {
+		return false
+	}
 	repo, ok := s.repo.(storeCredentialsRepository)
 	if !ok || s.cipher == nil {
 		return false
 	}
 	config, err := repo.GetAccountAutoLoginConfig(ctx, account.ID)
-	if err != nil || config.Revision < 1 {
+	if err != nil || !config.Enabled || config.Revision < 1 {
 		return false
 	}
 	credentials, err := s.cipher.DecryptAccountAutoLoginV2(account.ID, accountAppleLoginID(account), config.CredentialsCiphertext)
@@ -252,12 +247,15 @@ func (s *Service) hasSavedStorePassword(ctx context.Context, account domain.Acco
 }
 
 func (s *Service) hasSavedAccountPassword(ctx context.Context, account domain.Account) bool {
+	if !account.Enabled {
+		return false
+	}
 	repo, ok := s.repo.(storeCredentialsRepository)
 	if !ok || s.cipher == nil {
 		return false
 	}
 	config, err := repo.GetAccountAutoLoginConfig(ctx, account.ID)
-	if err != nil || config.Revision < 1 || strings.TrimSpace(config.CredentialsCiphertext) == "" {
+	if err != nil || !config.Enabled || config.Revision < 1 || strings.TrimSpace(config.CredentialsCiphertext) == "" {
 		return false
 	}
 	credentials, err := s.cipher.DecryptAccountAutoLoginV2(account.ID, accountAppleLoginID(account), config.CredentialsCiphertext)
@@ -275,8 +273,11 @@ func (s *Service) loadSavedAccountPassword(ctx context.Context, accountID int64)
 	if err != nil {
 		return nil, err
 	}
+	if !account.Enabled {
+		return nil, ErrSavedPasswordUnavailable
+	}
 	config, err := repo.GetAccountAutoLoginConfig(ctx, accountID)
-	if readinessMissing(err) || (err == nil && (config.Revision < 1 || strings.TrimSpace(config.CredentialsCiphertext) == "")) {
+	if readinessMissing(err) || (err == nil && (!config.Enabled || config.Revision < 1 || strings.TrimSpace(config.CredentialsCiphertext) == "")) {
 		return nil, ErrSavedPasswordUnavailable
 	}
 	if err != nil {

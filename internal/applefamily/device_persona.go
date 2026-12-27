@@ -17,11 +17,17 @@ func (s *Service) accountDeviceHeaders(ctx context.Context, accountID int64, ide
 }
 
 func (s *Service) shouldPreserveRemotePersona(ctx context.Context, accountID int64, identity domain.NativeDeviceSecrets) bool {
-	if identity.AdiPBB64 != "" || s.repo == nil {
-		return identity.AdiPBB64 != ""
+	if s.repo != nil && accountID > 0 {
+		if device, err := s.repo.GetNativeDevice(ctx, accountID); err == nil {
+			if device.Provider == "sidecar_adi" {
+				return false
+			}
+			if device.Provider == "remote_v3" {
+				return true
+			}
+		}
 	}
-	device, err := s.repo.GetNativeDevice(ctx, accountID)
-	return err == nil && device.Provider == "remote_v3"
+	return identity.AdiPBB64 != ""
 }
 
 func (s *Service) resolveAccountNativeRegion(ctx context.Context, accountID int64) string {
@@ -356,11 +362,10 @@ func (s *Service) accountSidecar(ctx context.Context, account domain.Account, id
 	if err != nil {
 		return nil, err
 	}
-	proxy, err := s.accountProxy(account)
+	proxy, requireProxy, err := s.resolveAccountEgress(ctx, account)
 	if err != nil {
 		return nil, err
 	}
-	requireProxy := (account.Proxy != nil && account.Proxy.Enabled) || strings.TrimSpace(proxy.Endpoint) != ""
 	if requireProxy && strings.TrimSpace(proxy.Endpoint) == "" {
 		return nil, applenative.ErrSidecarProxyRequired
 	}
@@ -376,6 +381,7 @@ func (s *Service) accountSidecar(ctx context.Context, account domain.Account, id
 		OSVersion:        hwProfile.OSVersion,
 		RequireProxy:     requireProxy,
 		IdentityVersion:  identity.IdentityVersion,
+		ProfileVersion:   identity.ProfileVersion,
 		MACAddress:       mac,
 	}).
 		WithOperationTimeouts(applenative.SidecarOperationTimeouts{
@@ -409,6 +415,10 @@ func (s *Service) persistentDeviceMAC(ctx context.Context, accountID int64, iden
 	if err != nil || len(raw) != 16 {
 		return nil, ErrAuthRequired
 	}
+	// Legacy devices with IdentityVersion==2 and ProfileVersion<=1 (e.g.
+	// upgraded accounts retaining older APS/hw_info.plist state) must keep
+	// their v1 MAC derivation; only explicit ProfileVersion>=2 or
+	// IdentityVersion>=3 advances the MAC formula.
 	macVersion := identity.ProfileVersion
 	if identity.IdentityVersion >= 3 && macVersion < 3 {
 		macVersion = 3

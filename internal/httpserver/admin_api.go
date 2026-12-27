@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"sort"
 	"strconv"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"icloud-api/internal/applefamily"
 	"icloud-api/internal/domain"
 	"icloud-api/internal/hmesync"
+	"icloud-api/internal/netproxy"
 	"icloud-api/internal/store"
 )
 
@@ -21,6 +23,7 @@ const (
 	adminAPILoginCSRFCookie   = "icloud_api_login_csrf"
 	adminAPICSRFHeader        = "X-CSRF-Token"
 	adminAPIMaxJSONBytes      = 64 << 10
+	adminAPIBatchMaxJSONBytes = 512 << 10
 	adminAPIDefaultPageLimit  = 20
 	adminAPIMaxPageLimit      = 1000
 	adminAPIMaxPageOffset     = 1_000_000
@@ -46,6 +49,8 @@ func (s *Server) registerAdminAPIRoutes(api *gin.RouterGroup) {
 	protected.Use(
 		s.adminAPIAuth(),
 		s.adminAPICSRF(),
+		s.adminAPICacheInvalidation(),
+		s.adminAPIManualEgress(),
 		s.adminAPICredentialAuditAfterPublication(),
 		s.adminAPIResourceAuthorizationWithRepository(s.store),
 		s.adminAPICredentialPublicationRoutes(),
@@ -83,6 +88,8 @@ func (s *Server) registerAdminAPIRoutes(api *gin.RouterGroup) {
 	protected.GET("/accounts/health-summary", s.adminAPIAccountHealthSummary)
 	protected.POST("/accounts", s.adminAPICreateAccount(basePath))
 	protected.POST("/accounts/proxy-test", s.adminAPITestAccountProxy)
+	protected.POST("/accounts/batch", s.adminAPIBatchCreateAccounts)
+	protected.POST("/accounts/batch-delete", s.adminAPIBatchDeleteAccounts)
 	protected.GET("/accounts/:id", s.adminAPIGetAccount)
 	protected.POST("/accounts/:id/web-session/keepalive", s.adminAPIKeepAliveWebSession)
 	protected.GET("/accounts/:id/auto-login", s.adminAPIGetAccountAutoLogin)
@@ -106,7 +113,6 @@ func (s *Server) registerAdminAPIRoutes(api *gin.RouterGroup) {
 	protected.POST("/accounts/:id/family/create", s.adminAPICreateFamily)
 	protected.POST("/accounts/:id/family/share-storage", s.adminAPIShareFamilyStorage)
 	protected.POST("/accounts/:id/family/join-storage", s.adminAPIJoinFamilyStorage)
-	protected.POST("/accounts/:id/family/leave-storage", s.adminAPILeaveFamilyStorage)
 	protected.POST("/accounts/:id/family/leave", s.adminAPILeaveFamily)
 	protected.PUT("/accounts/:id/family/storage-source", s.adminAPISetFamilyStorageSource)
 	protected.POST("/accounts/:id/family/enable-storage-sharing", s.adminAPIEnableFamilyStorageSharing)
@@ -114,7 +120,6 @@ func (s *Server) registerAdminAPIRoutes(api *gin.RouterGroup) {
 	protected.GET("/accounts/:id/family/candidates", s.adminAPIFamilyCandidates)
 	protected.POST("/accounts/:id/family/members/add", s.adminAPIAddFamilyMember)
 	protected.POST("/accounts/:id/family/members/add/code", s.adminAPIRequestFamilyMemberAddCode)
-	protected.POST("/accounts/:id/family/members", s.adminAPIAddFamilyMember)
 	protected.POST("/accounts/:id/family/members/add/verify", s.adminAPIVerifyAddFamilyMember)
 	protected.POST("/accounts/:id/family/members/remove", s.adminAPIRemoveFamilyMember)
 	protected.GET("/accounts/:id/family/invitations", s.adminAPIListFamilyInvitations)
@@ -142,14 +147,11 @@ func (s *Server) registerAdminAPIRoutes(api *gin.RouterGroup) {
 	protected.POST("/accounts/:id/apple-account-auth/verify", s.adminAPIAccountAuth)
 	protected.POST("/accounts/:id/apple-account-auth/code", s.adminAPIRequestAccountCode)
 	protected.DELETE("/accounts/:id/apple-account-auth", s.adminAPIAccountAuth)
-	protected.GET("/accounts/:id/aliases/auto-create/keys", s.adminAPIGetAliasAutoCreationKeys)
-	protected.DELETE("/accounts/:id/aliases/auto-create/keys", s.adminAPIAcknowledgeAliasAutoCreationKeys)
 	protected.POST("/accounts/:id/aliases", s.adminAPICreateAlias(basePath))
 	// Random local aliases are independent from Apple's Hide My Email plan.
 	// Keep /batch as a compatibility spelling for early custom-mailbox clients.
 	protected.POST("/accounts/:id/aliases/random", s.adminAPICreateRandomAliases(basePath))
 	protected.POST("/accounts/:id/aliases/batch", s.adminAPICreateRandomAliases(basePath))
-	protected.POST("/accounts/:id/aliases/generate", s.adminAPICreateRandomAliases(basePath))
 	protected.POST("/accounts/:id/aliases/sync", s.adminAPISyncAppleAliases)
 
 	protected.GET("/groups", s.adminAPIListMailGroups)
@@ -179,8 +181,34 @@ func (s *Server) registerAdminAPIRoutes(api *gin.RouterGroup) {
 	protected.GET("/inbox/suggest", s.adminAPIInboxSuggest)
 
 	protected.GET("/audit", s.adminAPIListAuditLogs)
-	protected.GET("/audit-logs", s.adminAPIListAuditLogs)
 	protected.GET("/logs", s.adminAPIListApplicationLogs)
+}
+
+func (s *Server) adminAPIManualEgress() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c != nil && c.Request != nil && shouldMarkAdminManualEgress(c.Request) {
+			c.Request = c.Request.WithContext(netproxy.WithManualEgress(c.Request.Context()))
+		}
+		c.Next()
+	}
+}
+
+func shouldMarkAdminManualEgress(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	switch req.Method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	case http.MethodGet:
+		if req.URL == nil {
+			return false
+		}
+		refresh := strings.ToLower(strings.TrimSpace(req.URL.Query().Get("refresh")))
+		return refresh == "1" || refresh == "true"
+	default:
+		return false
+	}
 }
 
 type adminAPIAdminDTO struct {
@@ -430,15 +458,10 @@ type adminAPIAutoCreationDTO struct {
 	TodayCreatedSince  string   `json:"today_created_since"`
 	LastError          string   `json:"last_error"`
 	PendingKeyCount    int      `json:"pending_key_count"`
-	PendingKeyTotal    int      `json:"pending_auto_created_key_count"`
 }
 
 type adminAPIAutoCreationRequest struct {
 	Enabled *bool `json:"enabled"`
-}
-
-type adminAPIAutoCreationKeysRequest struct {
-	AliasIDs []int64 `json:"alias_ids"`
 }
 
 type adminAPIMailGroupDTO struct {

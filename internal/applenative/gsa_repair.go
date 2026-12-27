@@ -5,13 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
 
-	"golang.org/x/net/html"
 	"howett.net/plist"
+	"icloud-api/internal/applerepair"
 )
 
 const (
@@ -225,33 +224,20 @@ func extractGSARepairBootJSON(body []byte) []byte {
 	if match := gsaBootArgs.FindSubmatch(body); len(match) == 2 {
 		return bytes.TrimSpace(match[1])
 	}
-	z := html.NewTokenizer(bytes.NewReader(body))
-	for {
-		switch z.Next() {
-		case html.ErrorToken:
-			if z.Err() == io.EOF {
-				return nil
-			}
-			return nil
-		case html.StartTagToken:
-			token := z.Token()
-			if token.Data != "script" {
-				continue
-			}
-			isBoot := false
-			for _, attr := range token.Attr {
-				if (attr.Key == "id" || attr.Key == "class") && strings.Contains(attr.Val, "boot_args") {
-					isBoot = true
-					break
-				}
-			}
-			if !isBoot {
-				continue
-			}
-			if z.Next() == html.TextToken {
-				return bytes.TrimSpace(z.Text())
-			}
-		}
+	raw, ok := applerepair.ExtractBootArgsJSON(body, false)
+	if !ok {
+		return nil
+	}
+	return raw
+}
+
+func isGSARepairManageOrigin(origin string) bool {
+	switch strings.ToLower(strings.TrimSpace(origin)) {
+	case "https://appleid.apple.com", "https://account.apple.com",
+		"https://appleid.apple.com.cn", "https://account.apple.com.cn":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -276,14 +262,14 @@ func resolveGSARepairTarget(baseURL, location string) (fullURL, endpointLabel, m
 	if u.Scheme != "https" || u.User != nil || u.RawPath != "" {
 		return "", "", "", false, false
 	}
-	if port := u.Port(); (port != "" && port != "443") || (strings.Contains(u.Host, ":") && port != "443") {
+	host, portOK := applerepair.StripDefaultHTTPSPort(u)
+	if !portOK {
 		return "", "", "", false, false
 	}
 	pathWithQuery := u.Path
 	if u.RawQuery != "" {
 		pathWithQuery += "?" + u.RawQuery
 	}
-	host := strings.ToLower(u.Hostname())
 	switch host {
 	case "gsa.apple.com":
 		if u.Path == "/auth" || (strings.HasPrefix(u.Path, "/auth/") && !strings.HasPrefix(u.Path, "/auth/repair")) {
@@ -293,14 +279,9 @@ func resolveGSARepairTarget(baseURL, location string) (fullURL, endpointLabel, m
 			return gsaOrigin + pathWithQuery, u.Path, gsaOrigin, false, true
 		}
 		return "", "", "", false, false
-	case "appleid.apple.com", "account.apple.com":
+	case "appleid.apple.com", "account.apple.com", "appleid.apple.com.cn", "account.apple.com.cn":
 		if u.Path == "/widget/account/repair" || strings.HasPrefix(u.Path, "/account/manage/repair") {
-			return "https://" + host + pathWithQuery, u.Path, "https://appleid.apple.com", false, true
-		}
-		return "", "", "", false, false
-	case "appleid.apple.com.cn", "account.apple.com.cn":
-		if u.Path == "/widget/account/repair" || strings.HasPrefix(u.Path, "/account/manage/repair") {
-			return "https://" + host + pathWithQuery, u.Path, "https://appleid.apple.com.cn", false, true
+			return "https://" + host + pathWithQuery, u.Path, "https://" + host, false, true
 		}
 		return "", "", "", false, false
 	default:
@@ -312,10 +293,11 @@ func resolveGSARepairTarget(baseURL, location string) (fullURL, endpointLabel, m
 // 顺序：已确认的管理主机(.com.cn) > 显式分区头/GSA 响应分区 > 国家码(仅分区完全未知时回退)。
 func (c *GSAClient) repairChinaPartition(sess *gsaRepairSession, headerPartition, routeCountry string) bool {
 	if sess != nil {
-		if sess.isCN || strings.HasSuffix(strings.ToLower(strings.TrimSpace(sess.manageOrigin)), ".com.cn") {
+		origin := strings.ToLower(strings.TrimSpace(sess.manageOrigin))
+		if sess.isCN || strings.HasSuffix(origin, ".com.cn") {
 			return true
 		}
-		if strings.EqualFold(strings.TrimSpace(sess.manageOrigin), "https://appleid.apple.com") {
+		if origin == "https://appleid.apple.com" || origin == "https://account.apple.com" {
 			return false
 		}
 	}
@@ -396,10 +378,13 @@ func (c *GSAClient) repairHeaders(ctx context.Context, sess *gsaRepairSession, t
 
 	headers["X-Apple-Privacy-Consent"] = "true"
 	if !isGSAHost {
+		lowerTargetHost := strings.ToLower(targetHost)
 		refererOrigin := "https://appleid.apple.com"
-		if sess != nil && (sess.manageOrigin == "https://appleid.apple.com" || sess.manageOrigin == "https://appleid.apple.com.cn") {
+		if isGSARepairManageOrigin("https://" + lowerTargetHost) {
+			refererOrigin = "https://" + lowerTargetHost
+		} else if sess != nil && isGSARepairManageOrigin(sess.manageOrigin) {
 			refererOrigin = sess.manageOrigin
-		} else if strings.HasSuffix(strings.ToLower(targetHost), ".com.cn") {
+		} else if strings.HasSuffix(lowerTargetHost, ".com.cn") {
 			refererOrigin = "https://appleid.apple.com.cn"
 		}
 		headers["Referer"] = refererOrigin + "/"
@@ -458,328 +443,33 @@ func (c *GSAClient) repairHeaders(ctx context.Context, sess *gsaRepairSession, t
 	return headers, nil
 }
 
-type gsaRepairOptionsDoc struct {
-	RepairType                       string          `json:"repairType"`
-	PhoneNumberRepair                bool            `json:"phoneNumberRepair"`
-	AllowSkipPhoneNumberVerification bool            `json:"allowSkipPhoneNumberVerification"`
-	RequiredSteps                    []string        `json:"requiredSteps"`
-	CurrentSteps                     []string        `json:"currentSteps"`
-	RemainingSteps                   []string        `json:"remainingSteps"`
-	RequiresPassword                 bool            `json:"requiresPassword"`
-	RequiresTerms                    *bool           `json:"requiresTerms"`
-	PrivacyConsentRepair             bool            `json:"privacyConsentRepair"`
-	PrivacyConsentRequired           bool            `json:"privacyConsentRequired"`
-	CountrySpecificConsentRequired   bool            `json:"countrySpecificPrivacyConsentRequired"`
-	CrossBorderConsentRequired       bool            `json:"appleCrossBorderPrivacyConsentRequired"`
-	CrossBorderGeneric               bool            `json:"crossBorderPrivacyConsentRequired"`
-	GCBDConsentRequired              bool            `json:"gcbdCrossBorderPrivacyConsentRequired"`
-	ADIConsentRequired               bool            `json:"adiToAspPrivacyConsentRequired"`
-	RequiredConsentCount             int             `json:"requiredConsentCount"`
-	RepairItems                      json.RawMessage `json:"repairItems"`
-	Type                             string          `json:"type"`
-	Attribute                        string          `json:"repairAttribute"`
-	GraceEnded                       *bool           `json:"phoneNumberRequirementGracePeriodEnded"`
-}
-
-func (o gsaRepairOptionsDoc) hasOtherActions() bool {
-	return o.RequiresPassword ||
-		(o.RequiresTerms != nil && *o.RequiresTerms) ||
-		o.PrivacyConsentRepair ||
-		o.PrivacyConsentRequired ||
-		o.CountrySpecificConsentRequired ||
-		o.CrossBorderConsentRequired ||
-		o.CrossBorderGeneric ||
-		o.GCBDConsentRequired ||
-		o.ADIConsentRequired ||
-		o.RequiredConsentCount != 0
-}
-
-type gsaPrivacySignals struct {
-	crossBorder           bool
-	appleCrossBorder      bool
-	gcbdCrossBorder       bool
-	countrySpecific       bool
-	adiConsent            bool
-	privacyRequired       bool
-	mentionsGCBD          bool
-	mentionsPrivacyNotice bool
-	mentionsADI           bool
-}
-
-func isGSAPrivacyStepName(step string) bool {
-	s := strings.ToLower(strings.TrimSpace(step))
-	return s == "crossborderprivacyconsent" ||
-		s == "privacyconsent" ||
-		s == "gcbdcrossborderprivacyconsent" ||
-		s == "applecrossborderprivacyconsent" ||
-		s == "countryspecificprivacyconsent" ||
-		s == "aditoaspprivacyconsent" ||
-		strings.Contains(s, "privacy")
-}
-
-func scanGSAPrivacySignals(v any, depth int, sig *gsaPrivacySignals) {
-	if depth > 8 || v == nil {
-		return
-	}
-	switch typed := v.(type) {
-	case map[string]any:
-		for k, child := range typed {
-			kl := strings.ToLower(strings.TrimSpace(k))
-			if strings.Contains(kl, "gcbd") {
-				if b, ok := child.(bool); !ok || b {
-					sig.mentionsGCBD = true
-				}
-			}
-			if kl == "privacynoticeaccepted" {
-				sig.mentionsPrivacyNotice = true
-			}
-			if b, ok := child.(bool); ok && b {
-				switch kl {
-				case "crossborderprivacyconsentrequired":
-					sig.crossBorder = true
-				case "applecrossborderprivacyconsentrequired":
-					sig.appleCrossBorder = true
-				case "gcbdcrossborderprivacyconsentrequired":
-					sig.gcbdCrossBorder = true
-					sig.mentionsGCBD = true
-				case "countryspecificprivacyconsentrequired":
-					sig.countrySpecific = true
-				case "aditoaspprivacyconsentrequired":
-					sig.adiConsent = true
-				case "privacyconsentrequired", "privacyconsentrepair":
-					sig.privacyRequired = true
-				}
-			}
-			scanGSAPrivacySignals(child, depth+1, sig)
-		}
-	case []any:
-		for _, child := range typed {
-			scanGSAPrivacySignals(child, depth+1, sig)
-		}
-	case string:
-		sl := strings.ToLower(strings.TrimSpace(typed))
-		if strings.Contains(sl, "gcbd") {
-			sig.mentionsGCBD = true
-		}
-		if sl == "privacynoticeaccepted" {
-			sig.mentionsPrivacyNotice = true
-		}
-		if sl == "aditoaspprivacyconsent" {
-			sig.mentionsADI = true
-		}
-	}
-}
-
-type gsaPrivacyConsentPlan struct {
-	RepairType     string
-	RequiredSteps  []string
-	RepairItems    json.RawMessage
-	PrivacyPrefs   map[string]any
-	UseADIEndpoint bool
-}
-
-func parseGSAPrivacyConsentPlan(body []byte, akRepairType string, isCN bool) (gsaPrivacyConsentPlan, string, bool) {
-	trimmed := bytes.TrimSpace(authJSON(body))
-	var rawMap map[string]any
-	var opts gsaRepairOptionsDoc
-	hasJSON := len(trimmed) > 0 && json.Unmarshal(trimmed, &rawMap) == nil && rawMap != nil && json.Unmarshal(trimmed, &opts) == nil
-
-	if !hasJSON {
-		akType := strings.TrimSpace(akRepairType)
-		if !isGSAPrivacyStepName(akType) {
-			return gsaPrivacyConsentPlan{}, safeGSAServiceCode(akType), false
-		}
-		opts.RepairType = akType
-		opts.RequiredSteps = []string{akType}
-		rawItems, _ := json.Marshal([]string{akType})
-		opts.RepairItems = rawItems
-	} else if opts.RepairType == "" && isGSAPrivacyStepName(akRepairType) {
-		opts.RepairType = strings.TrimSpace(akRepairType)
-	}
-
-	detectedType := opts.RepairType
-	if detectedType == "" {
-		detectedType = strings.TrimSpace(akRepairType)
-	}
-
-	if opts.RequiresPassword || (opts.RequiresTerms != nil && *opts.RequiresTerms) {
-		return gsaPrivacyConsentPlan{}, safeGSAServiceCode(detectedType), false
-	}
-
-	hasPrivacyStep := false
-	for _, step := range opts.RequiredSteps {
-		if isGSAPrivacyStepName(step) {
-			hasPrivacyStep = true
-			continue
-		}
-		if step != "phoneNumber" && step != "phoneNumberVerification" {
-			return gsaPrivacyConsentPlan{}, safeGSAServiceCode(detectedType), false
-		}
-	}
-
-	var sig gsaPrivacySignals
-	if rawMap != nil {
-		scanGSAPrivacySignals(rawMap, 0, &sig)
-		// 响应里的 country/countryCode 是账号注册国，CHN 账号可托管在全球分区：
-		// 不再据此强置 isCN，GCBD 仅在分区确认为 cn 或响应明确要求时才提交。
-	}
-	rtLower := strings.ToLower(strings.TrimSpace(opts.RepairType))
-	isPrivacyType := rtLower == "crossborderprivacyconsent" ||
-		rtLower == "privacyconsent" ||
-		rtLower == "gcbdcrossborderprivacyconsent" ||
-		rtLower == "applecrossborderprivacyconsent" ||
-		rtLower == "countryspecificprivacyconsent" ||
-		rtLower == "aditoaspprivacyconsent"
-
-	needsConsent := isPrivacyType ||
-		hasPrivacyStep ||
-		opts.CrossBorderGeneric ||
-		opts.CrossBorderConsentRequired ||
-		opts.GCBDConsentRequired ||
-		opts.CountrySpecificConsentRequired ||
-		opts.ADIConsentRequired ||
-		opts.PrivacyConsentRequired ||
-		opts.PrivacyConsentRepair ||
-		sig.crossBorder ||
-		sig.appleCrossBorder ||
-		sig.gcbdCrossBorder ||
-		sig.countrySpecific ||
-		sig.adiConsent ||
-		sig.privacyRequired
-	if !needsConsent {
-		return gsaPrivacyConsentPlan{}, safeGSAServiceCode(detectedType), false
-	}
-
-	prefs := map[string]any{
-		"appleCrossBorderPrivacyNoticeAccepted": true,
-	}
-	if isCN || opts.GCBDConsentRequired || sig.gcbdCrossBorder || sig.mentionsGCBD || strings.Contains(rtLower, "gcbd") {
-		prefs["gcbdCrossBorderPrivacyNoticeAccepted"] = true
-	}
-	if opts.PrivacyConsentRequired || sig.privacyRequired || sig.mentionsPrivacyNotice || rtLower == "privacyconsent" {
-		prefs["privacyNoticeAccepted"] = true
-	}
-	if opts.CountrySpecificConsentRequired || sig.countrySpecific || rtLower == "countryspecificprivacyconsent" {
-		prefs["countrySpecificPrivacyNoticeAccepted"] = true
-	}
-	useADI := opts.ADIConsentRequired || sig.adiConsent || sig.mentionsADI || rtLower == "aditoaspprivacyconsent"
-	if useADI {
-		prefs["adiToAspPrivacyNoticeAccepted"] = true
-	}
-
-	var privacySteps []string
-	for _, step := range opts.RequiredSteps {
-		if isGSAPrivacyStepName(step) {
-			privacySteps = append(privacySteps, step)
-		}
-	}
-	if len(privacySteps) == 0 {
-		stepName := opts.RepairType
-		if !isGSAPrivacyStepName(stepName) {
-			if isCN && (opts.GCBDConsentRequired || sig.gcbdCrossBorder) {
-				stepName = "gcbdCrossBorderPrivacyConsent"
-			} else {
-				stepName = "crossBorderPrivacyConsent"
-			}
-		}
-		privacySteps = []string{stepName}
-	}
-	repairType := opts.RepairType
-	if repairType == "" {
-		repairType = privacySteps[0]
-	}
-
-	return gsaPrivacyConsentPlan{
-		RepairType:     repairType,
-		RequiredSteps:  privacySteps,
-		RepairItems:    opts.RepairItems,
-		PrivacyPrefs:   prefs,
-		UseADIEndpoint: useADI,
-	}, safeGSAServiceCode(detectedType), true
+func parseGSAPrivacyConsentPlan(body []byte, akRepairType string, isCN bool) (applerepair.PrivacyConsentPlan, string, bool) {
+	// 响应里的 country/countryCode 是账号注册国，CHN 账号可托管在全球分区：
+	// GCBD 仅在分区确认为 cn 或响应明确要求时才提交。
+	plan, detected, ok := applerepair.ParsePrivacyConsentPlan(authJSON(body), applerepair.PrivacyConsentOptions{
+		AKRepairType:        akRepairType,
+		IsCN:                isCN,
+		ScanMode:            applerepair.ScanModeGSA,
+		AllowHeaderFallback: true,
+		FilterPrivacySteps:  true,
+	})
+	return plan, safeGSAServiceCode(detected), ok
 }
 
 func maySkipGSAPhoneRepair(body []byte) bool {
-	trimmed := bytes.TrimSpace(authJSON(body))
-	var opts gsaRepairOptionsDoc
-	if len(trimmed) == 0 || json.Unmarshal(trimmed, &opts) != nil {
-		return false
-	}
-	if opts.RepairType != "phone_number_requirement" || !opts.PhoneNumberRepair || !opts.AllowSkipPhoneNumberVerification {
-		return false
-	}
-	if opts.hasOtherActions() {
-		return false
-	}
-	if opts.RequiresTerms != nil && *opts.RequiresTerms {
-		return false
-	}
-	phoneRequired := false
-	for _, step := range opts.RequiredSteps {
-		if step == "phoneNumber" {
-			phoneRequired = true
-		}
-	}
-	for _, steps := range [][]string{opts.RequiredSteps, opts.CurrentSteps, opts.RemainingSteps} {
-		for _, step := range steps {
-			if step != "phoneNumber" && step != "phoneNumberVerification" {
-				return false
-			}
-		}
-	}
-	return phoneRequired
+	return applerepair.MaySkipPhoneRepair(authJSON(body))
 }
 
 func gsaRepairIsComplete(body []byte, headers http.Header) bool {
-	if headers != nil && strings.EqualFold(strings.TrimSpace(headers.Get("X-Apple-AK-Action")), "complete") {
-		return true
-	}
-	trimmed := bytes.TrimSpace(authJSON(body))
-	if len(trimmed) == 0 {
-		return false
-	}
-	var opts gsaRepairOptionsDoc
-	if json.Unmarshal(trimmed, &opts) != nil {
-		return false
-	}
-	if strings.EqualFold(opts.Attribute, "complete") && (opts.GraceEnded == nil || !*opts.GraceEnded) &&
-		len(opts.RequiredSteps) == 0 && len(opts.CurrentSteps) == 0 && len(opts.RemainingSteps) == 0 && !opts.hasOtherActions() {
-		return true
-	}
-	return false
+	return applerepair.IsComplete(authJSON(body), headers, true)
 }
 
 func gsaPrivacyRepairSettled(body []byte, headers http.Header) bool {
-	if maySkipGSAPhoneRepair(body) {
-		return false
-	}
-	if headers != nil {
-		akAction := strings.ToLower(strings.TrimSpace(headers.Get("X-Apple-AK-Action")))
-		if akAction == "complete" {
-			return true
-		}
-	}
-	trimmed := bytes.TrimSpace(authJSON(body))
-	if len(trimmed) == 0 {
-		// Native AuthKit endpoints may return 200/204 with empty body once no options remain.
-		return headers == nil || strings.TrimSpace(headers.Get("X-Apple-AK-Repair-Type")) == ""
-	}
-	var rawMap map[string]any
-	var opts gsaRepairOptionsDoc
-	if json.Unmarshal(trimmed, &rawMap) != nil || rawMap == nil || json.Unmarshal(trimmed, &opts) != nil {
-		return false
-	}
-	if opts.PhoneNumberRepair || opts.hasOtherActions() {
-		return false
-	}
-	if opts.GraceEnded != nil && *opts.GraceEnded {
-		return false
-	}
-	if len(opts.RequiredSteps) != 0 || len(opts.CurrentSteps) != 0 || len(opts.RemainingSteps) != 0 {
-		return false
-	}
-	var sig gsaPrivacySignals
-	scanGSAPrivacySignals(rawMap, 0, &sig)
-	return !sig.crossBorder && !sig.appleCrossBorder && !sig.gcbdCrossBorder && !sig.countrySpecific && !sig.adiConsent && !sig.privacyRequired
+	return applerepair.PrivacySettled(authJSON(body), headers, applerepair.SettledOptions{
+		ScanMode:                         applerepair.ScanModeGSA,
+		AllowAKActionComplete:            true,
+		AllowEmptyBodyWhenNoAKRepairType: true,
+	})
 }
 
 func gsaRepairHTTPFailure(stage, method, endpoint string, status int, headers http.Header, body []byte) error {
@@ -796,7 +486,7 @@ func gsaRepairHTTPFailure(stage, method, endpoint string, status int, headers ht
 }
 
 func repairEndpointsForOrigin(manageOrigin string) (optionsURL, optionsLabel, consentURL, consentLabel, adiConsentURL, adiConsentLabel string) {
-	if manageOrigin == "https://appleid.apple.com" || manageOrigin == "https://appleid.apple.com.cn" {
+	if isGSARepairManageOrigin(manageOrigin) {
 		optionsLabel = "/account/manage/repair/options"
 		optionsURL = manageOrigin + optionsLabel
 		consentLabel = "/account/manage/repair/privacy/consent"
@@ -859,7 +549,8 @@ func (c *GSAClient) completeAccountRepair(ctx context.Context, state *GSALogin, 
 			return newGSAProtocolError("gsa_repair_bootstrap", "", bootPath, http.StatusFound, initialHeaders, "", "disallowed_repair_redirect", ErrAccountRepairRequired)
 		}
 		if ok {
-			bootTarget, bootLabel, sess.manageOrigin = fullURL, label, mOrigin
+			bootTarget, bootLabel = fullURL, label
+			sess.setManageOrigin(mOrigin)
 		}
 	}
 
@@ -891,7 +582,8 @@ func (c *GSAClient) completeAccountRepair(ctx context.Context, state *GSALogin, 
 			} else if ok {
 				sess.captureHeaders(probeHeaders, true)
 				state.captureAuthHeaders(probeHeaders)
-				bootTarget, bootLabel, sess.manageOrigin = fullURL, label, mOrigin
+				bootTarget, bootLabel = fullURL, label
+				sess.setManageOrigin(mOrigin)
 			} else if probeStatus == http.StatusPreconditionFailed && strings.TrimSpace(probeHeaders.Get("Location")) == "" {
 				sess.captureHeaders(probeHeaders, true)
 				state.captureAuthHeaders(probeHeaders)
@@ -1038,31 +730,16 @@ func (c *GSAClient) completeAccountRepair(ctx context.Context, state *GSALogin, 
 	if akRepairType == "" {
 		akRepairType = sess.akRepairType
 	}
-	if akRepairType == "" && isGSAPrivacyStepName(state.Continuation) {
+	if akRepairType == "" && applerepair.IsPrivacyStepName(state.Continuation, false) {
 		akRepairType = state.Continuation
 	}
 
 	plan, detectedType, ok := parseGSAPrivacyConsentPlan(optBody, akRepairType, isCN)
 	if ok {
-		var repairItems any = []any{}
-		if trimmed := bytes.TrimSpace(plan.RepairItems); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
-			repairItems = plan.RepairItems
-		} else if len(plan.RequiredSteps) > 0 {
-			repairItems = plan.RequiredSteps
+		if !c.AllowAutoPrivacyConsent {
+			return newGSAProtocolError("gsa_repair_consent", "", consentLabel, optStatus, optHeaders, detectedType, "privacy_consent_confirmation_required", ErrAccountRepairRequired)
 		}
-		consentPayload := map[string]any{
-			"requiredSteps":  plan.RequiredSteps,
-			"completedSteps": []string{},
-			"repairContext": map[string]any{
-				"repairType":  plan.RepairType,
-				"repairItems": repairItems,
-			},
-			"account": map[string]any{
-				"preferences": map[string]any{
-					"privacyPreferences": plan.PrivacyPrefs,
-				},
-			},
-		}
+		consentPayload := applerepair.BuildConsentPayload(plan, true)
 		payloadBytes, err := json.Marshal(consentPayload)
 		if err != nil {
 			return newGSAProtocolError("gsa_repair_consent", "", consentLabel, 0, nil, "", "marshal_consent_error", ErrUpstreamService)
@@ -1151,7 +828,7 @@ func (c *GSAClient) completeAccountRepair(ctx context.Context, state *GSALogin, 
 	if !settled {
 		code := detectedType
 		if code == "" {
-			var probe gsaRepairOptionsDoc
+			var probe applerepair.OptionsDoc
 			if json.Unmarshal(bytes.TrimSpace(authJSON(optBody)), &probe) == nil {
 				code = safeGSAServiceCode(probe.RepairType)
 			}

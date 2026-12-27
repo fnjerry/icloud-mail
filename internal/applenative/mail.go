@@ -125,10 +125,24 @@ func (c *nativeAccountSettings) snapshot() map[string]string {
 }
 
 func nativeMailHeaders(req *http.Request, session domain.NativeSessionSecrets, headers map[string]string) {
-	for _, key := range []string{"X-Apple-I-MD", "X-Apple-I-MD-M", "X-Apple-I-MD-RINFO", "X-Apple-I-MD-LU", "X-Apple-I-Client-Time", "X-Apple-I-TimeZone", "X-Apple-Locale", "X-MMe-Device-Id", "X-MMe-Client-Info", "X-Apple-I-SRL-NO", "X-Apple-Requested-Partition"} {
+	for _, key := range []string{"X-Apple-I-MD", "X-Apple-I-MD-M", "X-Apple-I-MD-RINFO", "X-Apple-I-MD-LU", "X-Apple-I-Client-Time", "X-Apple-I-TimeZone", "X-Apple-Locale", "X-MMe-Device-Id", "X-MMe-Client-Info", "X-Apple-I-SRL-NO"} {
 		if value := lookupFamilyHeader(headers, key); value != "" {
+			if key == "X-MMe-Client-Info" {
+				value = normalizeGSAClientInfo(value)
+			}
 			req.Header.Set(key, value)
 		}
+	}
+	if req.URL != nil {
+		host := strings.ToLower(req.URL.Hostname())
+		if host == "icloud.com.cn" || strings.HasSuffix(host, ".icloud.com.cn") ||
+			host == "apple.com.cn" || strings.HasSuffix(host, ".apple.com.cn") {
+			req.Header.Set("X-Apple-Requested-Partition", "1")
+		} else {
+			req.Header.Del("X-Apple-Requested-Partition")
+		}
+	} else {
+		req.Header.Del("X-Apple-Requested-Partition")
 	}
 	for _, pair := range [][2]string{{"X-Apple-MD", "X-Apple-I-MD"}, {"X-Apple-MD-M", "X-Apple-I-MD-M"}, {"X-Apple-MD-RINFO", "X-Apple-I-MD-RINFO"}} {
 		value := lookupFamilyHeader(headers, pair[0])
@@ -180,24 +194,8 @@ func nativeMailHeaders(req *http.Request, session domain.NativeSessionSecrets, h
 		}
 		req.Header.Set("X-Apple-I-Locale", locale)
 	}
-	if req.URL != nil {
-		host := strings.ToLower(req.URL.Hostname())
-		var webOrigin string
-		switch {
-		case host == "icloud.com.cn" || strings.HasSuffix(host, ".icloud.com.cn"):
-			webOrigin = "https://www.icloud.com.cn"
-		case host == "icloud.com" || strings.HasSuffix(host, ".icloud.com"):
-			webOrigin = "https://www.icloud.com"
-		}
-		if webOrigin != "" {
-			if req.Header.Get("Origin") == "" {
-				req.Header.Set("Origin", webOrigin)
-			}
-			if req.Header.Get("Referer") == "" {
-				req.Header.Set("Referer", webOrigin+"/")
-			}
-		}
-	}
+	req.Header.Del("Origin")
+	req.Header.Del("Referer")
 	req.SetBasicAuth(session.DSID, session.MMEAuthToken)
 }
 
@@ -234,6 +232,14 @@ func nativeMailUserAgent(headers map[string]string) string {
 }
 
 func (c *nativeAccountSettings) request(ctx context.Context, method, endpoint string, payload []byte) ([]byte, int, error) {
+	return c.requestInternal(ctx, method, endpoint, payload, true)
+}
+
+func (c *nativeAccountSettings) requestAllowForbidden(ctx context.Context, method, endpoint string, payload []byte) ([]byte, int, error) {
+	return c.requestInternal(ctx, method, endpoint, payload, false)
+}
+
+func (c *nativeAccountSettings) requestInternal(ctx context.Context, method, endpoint string, payload []byte, treatForbiddenAsExpired bool) ([]byte, int, error) {
 	if numericDSID(c.session.DSID) == "" || c.session.ADSID == "" || c.session.MMEAuthToken == "" {
 		return nil, 0, ErrNativeSessionExpired
 	}
@@ -255,7 +261,9 @@ func (c *nativeAccountSettings) request(ctx context.Context, method, endpoint st
 		req.Header.Set("Content-Type", "application/json")
 	}
 	body, headers, status, err := plusRead(c.http, req)
-	if status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusMisdirectedRequest || status == 450 {
+	expired := status == http.StatusUnauthorized || status == http.StatusMisdirectedRequest || status == 450 ||
+		(treatForbiddenAsExpired && status == http.StatusForbidden)
+	if expired {
 		slog.Warn("native_account_settings_auth_rejected",
 			"method", method,
 			"host", u.Host,
@@ -437,14 +445,6 @@ func nativeExtractICloudAliases(block map[string]any) []string {
 		}
 	}
 	return out
-}
-
-func nativeExtractICloudAlias(block map[string]any) string {
-	aliases := nativeExtractICloudAliases(block)
-	if len(aliases) == 0 {
-		return ""
-	}
-	return aliases[0]
 }
 
 func nativeCleanAppleServiceURL(raw string, domains ...string) string {

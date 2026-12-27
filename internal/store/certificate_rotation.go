@@ -82,6 +82,9 @@ func (s *Store) CommitAPSCertificateRotation(ctx context.Context, change APSCert
 	}
 	var challengesExpired int64
 	if err := s.nativeWriteTx(ctx, id, change.LoginID, &change.ProxyRevision, func(tx *sql.Tx) error {
+		if err := s.ensureCiphertextKeyAllowedTx(ctx, tx, aps.Ciphertext, native.DeviceCiphertext, candidate.EncryptedBundle); err != nil {
+			return err
+		}
 		challengesExpired = 0
 		if err := s.fenceCertificateRotationTx(ctx, tx, change); err != nil {
 			return err
@@ -99,7 +102,8 @@ func (s *Store) CommitAPSCertificateRotation(ctx context.Context, change APSCert
 		now := timestamp(s.now())
 		result, err := s.txExecContext(ctx, tx, `UPDATE apple_aps_devices SET enabled=TRUE,
 			cert_subject=?,cert_not_after=?,push_token_fingerprint=?,encrypted_payload=?,connection_state='disconnected',
-			last_connected_at=NULL,last_error_message='',device_registered=FALSE,last_registered_at=NULL,updated_at=?
+			last_connected_at=NULL,last_error_message='',device_registered=FALSE,last_registered_at=NULL,
+			rotation_reregister_pending=(device_registered OR rotation_reregister_pending),updated_at=?
 			WHERE account_id=? AND encrypted_payload=?`, aps.CertSubject, timestamp(aps.CertNotAfter), aps.Fingerprint,
 			aps.Ciphertext, now, id, change.PreviousAPSCiphertext)
 		if err := deviceFirstAffected(result, err, ErrDeviceFirstConflict); err != nil {

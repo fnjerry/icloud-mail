@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -69,42 +70,60 @@ type Store struct {
 		aliasID, version int64,
 		credentialCiphertext, apiKey string,
 	) (domain.AliasCredentialMaterial, error)
-	rowCipher                RowCipher
-	mailArchiveDir           string
-	mailArchivePolicyMu      sync.Mutex
-	mailArchiveDefaults      atomic.Pointer[domain.MailArchivePolicy]
-	mailArchivePolicy        atomic.Pointer[domain.MailArchivePolicy]
-	archiveEvictPolicyMu     sync.RWMutex
-	mailArchivePolicyGen     atomic.Uint64
-	orphanArchiveCursorMu    sync.Mutex
-	orphanArchiveCursor      string
-	mailArchiveLocksMu       sync.Mutex
-	unattributedArchiveMu    sync.Mutex
-	mailArchiveAccountLocks  map[int64]*archiveAccountLock
-	archiveDirs              sync.Map
-	archiveRevMu             sync.Mutex
-	archiveRevNext           int64
-	archiveRevMax            int64
-	archiveUsageMu           sync.Mutex
-	archiveUsageKnown        atomic.Bool
-	archiveUsedBytes         atomic.Int64
-	archiveMaintenanceGate   chan struct{}
-	archiveMaintenanceInit   sync.Once
-	archiveMaintenanceRounds atomic.Int64
-	archiveDirSync          sync.Map
-	webhookActivity         atomic.Pointer[webhookActivity]
-	mailboxCache            mailboxHotCache
-	slowQueryThresholdNS    atomic.Int64
-	slowQueryLogger         atomic.Pointer[slog.Logger]
-	mailboxChangesMu        sync.Mutex
-	mailboxChanges          map[int64]chan struct{}
-	mailJourneyMu           sync.Mutex
-	mailJourneyQueue        chan func(context.Context)
-	mailJourneyDone         chan struct{}
-	mailJourneyCancel       context.CancelFunc
-	mailJourneyClosed       bool
-	analyzeCancel           context.CancelFunc
-	analyzeDone             chan struct{}
+	rowCipher                  RowCipher
+	mailArchiveDir             string
+	mailArchivePolicyMu        sync.Mutex
+	mailArchiveDefaults        atomic.Pointer[domain.MailArchivePolicy]
+	mailArchivePolicy          atomic.Pointer[domain.MailArchivePolicy]
+	archiveEvictPolicyMu       sync.RWMutex
+	mailArchivePolicyGen       atomic.Uint64
+	orphanArchiveCursorMu      sync.Mutex
+	orphanArchiveCursor        string
+	mailArchiveLocksMu         sync.Mutex
+	unattributedArchiveMu      sync.Mutex
+	mailArchiveAccountLocks    map[int64]*archiveAccountLock
+	archiveDirs                sync.Map
+	archiveRevMu               sync.Mutex
+	archiveRevNext             int64
+	archiveRevMax              int64
+	archiveUsageMu             sync.Mutex
+	archiveUsageKnown          atomic.Bool
+	archiveUsedBytes           atomic.Int64
+	archiveMaintenanceGate     chan struct{}
+	archiveMaintenanceInit     sync.Once
+	archiveMaintenanceRounds   atomic.Int64
+	archiveHashMu              sync.Mutex
+	archiveHashCache           map[string]archiveHashCacheEntry
+	archiveHashOrder           []string
+	archiveDirSync             sync.Map
+	webhookActivity            atomic.Pointer[webhookActivity]
+	mailboxCache               mailboxHotCache
+	slowQueryThresholdNS       atomic.Int64
+	slowQueryLogger            atomic.Pointer[slog.Logger]
+	mailboxChangesMu           sync.Mutex
+	mailboxChanges             map[int64]chan struct{}
+	mailJourneyMu              sync.Mutex
+	mailJourneyQueue           chan func(context.Context)
+	mailJourneyDone            chan struct{}
+	mailJourneyCancel          context.CancelFunc
+	mailJourneyClosed          bool
+	poolEnrollDirty            atomic.Bool
+	poolEnrollLastFullAt       atomic.Int64
+	poolWakeMu                 sync.Mutex
+	poolWake                   chan struct{}
+	aliasScheduleWakeMu        sync.Mutex
+	aliasScheduleWake          chan struct{}
+	webhookDeliveryWakeMu      sync.Mutex
+	webhookDeliveryWake        chan struct{}
+	archiveCleanupMu           sync.Mutex
+	archiveCleanupWake         chan struct{}
+	archiveCleanupClose        chan struct{}
+	archiveCleanupCancel       context.CancelFunc
+	archiveCleanupDone         chan struct{}
+	archiveCleanupClosed       bool
+	archiveCleanupPendingBytes atomic.Int64
+	analyzeCancel              context.CancelFunc
+	analyzeDone                chan struct{}
 }
 
 // Open opens a PostgreSQL database and applies all migrations.
@@ -173,7 +192,7 @@ func openPostgres(ctx context.Context, dataSource string, maxOpenConns int) (*St
 	}{normHost, pgxCfg.Database, schemaKey, pgxCfg.Port}
 	value, _ := sharedMailboxEpochs.LoadOrStore(key, &sharedMailboxEpoch{})
 	shared := value.(*sharedMailboxEpoch)
-	pgxCfg.Tracer = mailboxWriteTracer{shared}
+	pgxCfg.Tracer = newMailboxWriteTracer(shared)
 	db := stdlib.OpenDB(*pgxCfg)
 	maxOpen := resolveDBMaxOpenConns(maxOpenConns)
 	db.SetMaxOpenConns(maxOpen)
@@ -221,6 +240,30 @@ var startupAnalyzeTables = [...]string{
 	"pool_members",
 	"pool_leases",
 	"pool_webhook_deliveries",
+	"audit_logs",
+	"pool_requests",
+	"pool_consumed_addresses",
+	"account_runtime_leases",
+	"account_jobs",
+	"archived_messages",
+	"alias_messages",
+	"apple_alias_creation_events",
+	"apple_alias_creation_candidates",
+	"pending_alias_api_keys",
+	"alias_receive_revisions",
+	"apple_creation_attempts",
+	"pool_alias_retirement_jobs",
+	"pool_alias_retirement_job_items",
+	"auth_challenges",
+	"apple_native_sessions",
+	"apple_aps_devices",
+	"latest_messages",
+	"account_pacing_events",
+	"account_auto_login_configs",
+	"apple_account_sessions",
+	"apple_web_sessions",
+	"device_generations",
+	"capability_sessions",
 }
 
 func (s *Store) startBackgroundAnalyze() {
@@ -266,7 +309,203 @@ func newStore(db *sql.DB) *Store {
 	policy := domain.DefaultMailArchivePolicy(0, 0)
 	s.mailArchiveDefaults.Store(&policy)
 	s.mailArchivePolicy.Store(&policy)
+	s.poolEnrollDirty.Store(true)
 	return s
+}
+
+func (s *Store) markPoolEnrollDirty() {
+	if s == nil {
+		return
+	}
+	s.poolEnrollDirty.Store(true)
+	s.NotifyPoolMaintenance()
+}
+
+// PoolMaintenanceWake returns a buffered-1 channel signaled when pool
+// auto-enrollment inputs or active leases change.
+func (s *Store) PoolMaintenanceWake() <-chan struct{} {
+	if s == nil {
+		return nil
+	}
+	s.poolWakeMu.Lock()
+	if s.poolWake == nil {
+		s.poolWake = make(chan struct{}, 1)
+	}
+	ch := s.poolWake
+	s.poolWakeMu.Unlock()
+	return ch
+}
+
+// NotifyPoolMaintenance delivers a non-blocking coalesced wakeup signal to
+// the pool maintenance scheduler.
+func (s *Store) NotifyPoolMaintenance() {
+	if s == nil {
+		return
+	}
+	s.poolWakeMu.Lock()
+	if s.poolWake == nil {
+		s.poolWake = make(chan struct{}, 1)
+	}
+	ch := s.poolWake
+	s.poolWakeMu.Unlock()
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+// AliasCreationScheduleWake returns a buffered-1 channel signaled when an
+// automatic alias creation schedule is enabled, rescheduled, or unblocked.
+func (s *Store) AliasCreationScheduleWake() <-chan struct{} {
+	if s == nil {
+		return nil
+	}
+	s.aliasScheduleWakeMu.Lock()
+	if s.aliasScheduleWake == nil {
+		s.aliasScheduleWake = make(chan struct{}, 1)
+	}
+	ch := s.aliasScheduleWake
+	s.aliasScheduleWakeMu.Unlock()
+	return ch
+}
+
+// NotifyAliasCreationSchedules delivers a non-blocking coalesced wakeup signal
+// to the automatic alias creation scheduler.
+func (s *Store) NotifyAliasCreationSchedules() {
+	if s == nil {
+		return
+	}
+	s.aliasScheduleWakeMu.Lock()
+	if s.aliasScheduleWake == nil {
+		s.aliasScheduleWake = make(chan struct{}, 1)
+	}
+	ch := s.aliasScheduleWake
+	s.aliasScheduleWakeMu.Unlock()
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+// WebhookDeliveryWake returns a buffered-1 channel signaled when a webhook
+// delivery is enqueued, replayed, released, or scheduled for retry.
+func (s *Store) WebhookDeliveryWake() <-chan struct{} {
+	if s == nil {
+		return nil
+	}
+	s.webhookDeliveryWakeMu.Lock()
+	if s.webhookDeliveryWake == nil {
+		s.webhookDeliveryWake = make(chan struct{}, 1)
+	}
+	ch := s.webhookDeliveryWake
+	s.webhookDeliveryWakeMu.Unlock()
+	return ch
+}
+
+// NotifyWebhookDeliveries delivers a non-blocking coalesced wakeup signal to
+// the webhook outbox dispatcher.
+func (s *Store) NotifyWebhookDeliveries() {
+	if s == nil {
+		return
+	}
+	s.webhookDeliveryWakeMu.Lock()
+	if s.webhookDeliveryWake == nil {
+		s.webhookDeliveryWake = make(chan struct{}, 1)
+	}
+	ch := s.webhookDeliveryWake
+	s.webhookDeliveryWakeMu.Unlock()
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Store) triggerArchiveCleanupAsync(addedBytes int64) {
+	if s == nil || s.db == nil || addedBytes <= 0 {
+		return
+	}
+	s.archiveCleanupMu.Lock()
+	if s.archiveCleanupClosed {
+		s.archiveCleanupMu.Unlock()
+		return
+	}
+	if s.archiveCleanupWake == nil {
+		wake := make(chan struct{}, 1)
+		closeCh := make(chan struct{})
+		done := make(chan struct{})
+		runCtx, cancel := context.WithCancel(context.Background())
+		s.archiveCleanupWake = wake
+		s.archiveCleanupClose = closeCh
+		s.archiveCleanupCancel = cancel
+		s.archiveCleanupDone = done
+		go s.runArchiveCleanupWorker(runCtx, wake, closeCh, done)
+	}
+	wake := s.archiveCleanupWake
+	s.archiveCleanupPendingBytes.Add(addedBytes)
+	s.archiveCleanupMu.Unlock()
+
+	select {
+	case wake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Store) runArchiveCleanupWorker(runCtx context.Context, wake <-chan struct{}, closeCh <-chan struct{}, done chan struct{}) {
+	defer close(done)
+	for {
+		select {
+		case <-closeCh:
+			return
+		case <-wake:
+		}
+		select {
+		case <-closeCh:
+			return
+		default:
+		}
+		addedBytes := s.archiveCleanupPendingBytes.Swap(0)
+		if addedBytes <= 0 {
+			continue
+		}
+		cleanupCtx, cancel := context.WithTimeout(runCtx, 30*time.Second)
+		err := s.enforceMailArchiveLimitAfterSync(cleanupCtx, addedBytes)
+		cancel()
+		if err != nil && runCtx.Err() == nil {
+			if logger := s.slowQueryLogger.Load(); logger != nil {
+				logger.Warn("async mailbox archive limit enforcement failed", "event", "archive_cleanup_failed", "error", err)
+			}
+		}
+	}
+}
+
+func (s *Store) closeArchiveCleanupWorker() {
+	if s == nil {
+		return
+	}
+	s.archiveCleanupMu.Lock()
+	if s.archiveCleanupClosed {
+		done := s.archiveCleanupDone
+		s.archiveCleanupMu.Unlock()
+		if done != nil {
+			<-done
+		}
+		return
+	}
+	s.archiveCleanupClosed = true
+	closeCh := s.archiveCleanupClose
+	cancel := s.archiveCleanupCancel
+	done := s.archiveCleanupDone
+	s.archiveCleanupMu.Unlock()
+
+	if closeCh != nil {
+		close(closeCh)
+	}
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
 }
 
 func (s *Store) mailArchiveDefaultSnapshot() domain.MailArchivePolicy {
@@ -363,12 +602,63 @@ func (s *Store) SetSlowQueryLogger(thresholdMS int, logger *slog.Logger) {
 	s.slowQueryThresholdNS.Store(int64(time.Duration(thresholdMS) * time.Millisecond))
 }
 
+func slowQueryCaller() string {
+	var pcs [16]uintptr
+	n := runtime.Callers(1, pcs[:])
+	if n == 0 {
+		return "unknown"
+	}
+	frames := runtime.CallersFrames(pcs[:n])
+	for {
+		frame, more := frames.Next()
+		fn := trimSlowQueryCaller(frame.Function)
+		if fn != "" && !isSlowQueryInternalFrame(fn) {
+			return fn
+		}
+		if !more {
+			break
+		}
+	}
+	return "unknown"
+}
+
+func trimSlowQueryCaller(full string) string {
+	if full == "" {
+		return ""
+	}
+	if slash := strings.LastIndexByte(full, '/'); slash >= 0 && slash+1 < len(full) {
+		return full[slash+1:]
+	}
+	return full
+}
+
+func isSlowQueryInternalFrame(fn string) bool {
+	if strings.HasPrefix(fn, "runtime.") {
+		return true
+	}
+	for _, internal := range [...]string{
+		"store.slowQueryCaller",
+		"store.(*Store).recordSlowQuery",
+		"store.(*Store).execContext",
+		"store.(*Store).queryContext",
+		"store.(*Store).queryRowContext",
+		"store.(*Store).txExecContext",
+		"store.(*Store).txQueryContext",
+		"store.(*Store).txQueryRowContext",
+	} {
+		if fn == internal || strings.HasPrefix(fn, internal+".") {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Store) recordSlowQuery(start time.Time, operation string) {
 	duration := time.Since(start)
 	threshold := time.Duration(s.slowQueryThresholdNS.Load())
 	if threshold > 0 && duration >= threshold {
 		if logger := s.slowQueryLogger.Load(); logger != nil {
-			logger.Warn("database slow query", "event", "slow_query", "operation", operation, "duration_ms", duration.Milliseconds(), "threshold_ms", threshold.Milliseconds(), "dialect", "postgres")
+			logger.Warn("database slow query", "event", "slow_query", "operation", operation, "duration_ms", duration.Milliseconds(), "threshold_ms", threshold.Milliseconds(), "dialect", "postgres", "caller", slowQueryCaller())
 		}
 	}
 }
@@ -380,50 +670,198 @@ func (s *Store) PingContext(ctx context.Context) error {
 
 // Observe the driver's commit result, including transactions using raw sql.Tx
 // helpers and autocommit writes with RETURNING. Rollbacks do not publish data.
-type mailboxWriteTracer struct{ shared *sharedMailboxEpoch }
-
-func (mailboxWriteTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
-	return ctx
+type mailboxWriteTraceState struct {
+	mu      sync.Mutex
+	pending map[*pgx.Conn]bool
 }
 
-func (t mailboxWriteTracer) TraceQueryEnd(_ context.Context, conn *pgx.Conn, data pgx.TraceQueryEndData) {
-	tag := data.CommandTag
-	if data.Err == nil && (tag.String() == "COMMIT" ||
-		(conn.PgConn().TxStatus() == 'I' && (tag.Insert() || tag.Update() || tag.Delete()))) {
-		t.shared.epoch.Add(1)
+type mailboxWriteTracer struct {
+	shared *sharedMailboxEpoch
+	state  *mailboxWriteTraceState
+}
+
+type mailboxWriteRelevantKey struct{}
+
+func newMailboxWriteTracer(shared *sharedMailboxEpoch) *mailboxWriteTracer {
+	return &mailboxWriteTracer{shared: shared, state: &mailboxWriteTraceState{pending: make(map[*pgx.Conn]bool)}}
+}
+
+var mailboxCoreWriteTableSet = map[string]struct{}{
+	"accounts":                 {},
+	"aliases":                  {},
+	"account_mailbox_settings": {},
+	"account_mail_transports":  {},
+	"account_proxy_configs":    {},
+	"hme_forwarding_snapshots": {},
+	"mail_groups":              {},
+	"latest_messages":          {},
+	"alias_messages":           {},
+	"archived_messages":        {},
+	"alias_receive_revisions":  {},
+	"pool_accounts":            {},
+	"pool_clients":             {},
+	"pool_project_aliases":     {},
+	"pool_leases":              {},
+}
+
+func isSQLIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func mailboxCoreWriteSQL(query string) bool {
+	var firstToken string
+	hasWriteVerb := false
+	hasCoreTable := false
+	for i := 0; i < len(query); {
+		for i < len(query) && !isSQLIdentByte(query[i]) {
+			i++
+		}
+		if i >= len(query) {
+			break
+		}
+		start := i
+		for i < len(query) && isSQLIdentByte(query[i]) {
+			i++
+		}
+		tok := strings.ToLower(query[start:i])
+		if firstToken == "" {
+			firstToken = tok
+			if firstToken == "select" || firstToken == "show" {
+				return false
+			}
+			if firstToken == "insert" || firstToken == "update" || firstToken == "delete" {
+				hasWriteVerb = true
+			}
+			continue
+		}
+		if !hasWriteVerb && (tok == "insert" || tok == "update" || tok == "delete") {
+			hasWriteVerb = true
+		}
+		if _, ok := mailboxCoreWriteTableSet[tok]; ok {
+			hasCoreTable = true
+		}
+		if hasWriteVerb && hasCoreTable {
+			return true
+		}
+	}
+	return hasWriteVerb && hasCoreTable
+}
+
+type mailboxWriteTraceMeta struct {
+	relevant bool
+	txEnd    bool
+}
+
+func isMailboxTxEndSQL(query string) bool {
+	trimmed := strings.TrimSpace(query)
+	if trimmed == "" {
+		return false
+	}
+	first := trimmed
+	if idx := strings.IndexAny(trimmed, " \t\r\n;"); idx >= 0 {
+		first = trimmed[:idx]
+	}
+	return strings.EqualFold(first, "commit") || strings.EqualFold(first, "rollback")
+}
+
+func (mailboxWriteTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	return context.WithValue(ctx, mailboxWriteRelevantKey{}, mailboxWriteTraceMeta{
+		relevant: mailboxCoreWriteSQL(data.SQL),
+		txEnd:    isMailboxTxEndSQL(data.SQL),
+	})
+}
+
+func (t mailboxWriteTracer) pruneClosedPendingLocked() {
+	if len(t.state.pending) <= 64 {
+		return
+	}
+	for c := range t.state.pending {
+		if c == nil || c.IsClosed() {
+			delete(t.state.pending, c)
+		}
 	}
 }
 
+func (t mailboxWriteTracer) TraceQueryEnd(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryEndData) {
+	meta, _ := ctx.Value(mailboxWriteRelevantKey{}).(mailboxWriteTraceMeta)
+	if data.Err != nil {
+		if meta.txEnd || conn == nil || conn.IsClosed() {
+			t.state.mu.Lock()
+			delete(t.state.pending, conn)
+			t.pruneClosedPendingLocked()
+			t.state.mu.Unlock()
+		}
+		return
+	}
+	tag := data.CommandTag
+	t.state.mu.Lock()
+	defer t.state.mu.Unlock()
+	if tag.String() == "COMMIT" {
+		if t.state.pending[conn] {
+			t.shared.epoch.Add(1)
+		}
+		delete(t.state.pending, conn)
+		return
+	}
+	if tag.String() == "ROLLBACK" {
+		delete(t.state.pending, conn)
+		return
+	}
+	if !meta.relevant || !(tag.Insert() || tag.Update() || tag.Delete()) {
+		return
+	}
+	if conn != nil && conn.PgConn() != nil && conn.PgConn().TxStatus() == 'I' {
+		t.shared.epoch.Add(1)
+	} else if conn != nil {
+		t.state.pending[conn] = true
+		t.pruneClosedPendingLocked()
+	}
+}
+
+const (
+	runtimeHeartbeatInterval   = 15 * time.Second
+	runtimeHeartbeatPruneEvery = 40 // ~10m between 24h stale-instance purges
+)
+
 func (s *Store) startRuntimeHeartbeat(ctx context.Context) error {
 	started := s.now().UTC()
-	heartbeat := func(ctx context.Context) error {
+	heartbeat := func(ctx context.Context, pruneExpired bool) error {
 		// Re-register after a long outage. A SELECT command tag keeps this
 		// periodic write from invalidating the shared mailbox cache.
 		var alive bool
-		return s.db.QueryRowContext(ctx, `WITH expired AS (
-			DELETE FROM runtime_instances WHERE instance_id <> $1 AND heartbeat_at < now() - interval '24 hours'
-		), refreshed AS (
+		if pruneExpired {
+			return s.db.QueryRowContext(ctx, `WITH expired AS (
+				DELETE FROM runtime_instances WHERE instance_id <> $1 AND heartbeat_at < now() - interval '24 hours'
+			), refreshed AS (
+				INSERT INTO runtime_instances(instance_id, started_at, heartbeat_at) VALUES ($1, $2, now())
+				ON CONFLICT(instance_id) DO UPDATE SET heartbeat_at = excluded.heartbeat_at
+				WHERE runtime_instances.stopped_at IS NULL RETURNING true
+			) SELECT * FROM refreshed`, s.runtimeInstanceID, started).Scan(&alive)
+		}
+		return s.db.QueryRowContext(ctx, `WITH refreshed AS (
 			INSERT INTO runtime_instances(instance_id, started_at, heartbeat_at) VALUES ($1, $2, now())
 			ON CONFLICT(instance_id) DO UPDATE SET heartbeat_at = excluded.heartbeat_at
 			WHERE runtime_instances.stopped_at IS NULL RETURNING true
 		) SELECT * FROM refreshed`, s.runtimeInstanceID, started).Scan(&alive)
 	}
-	if err := heartbeat(ctx); err != nil {
+	if err := heartbeat(ctx, true); err != nil {
 		return err
 	}
 	runCtx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(5 * time.Second)
+		ticker := time.NewTicker(runtimeHeartbeatInterval)
 		defer ticker.Stop()
+		ticks := 0
 		for {
 			select {
 			case <-runCtx.Done():
 				return
 			case <-ticker.C:
+				ticks++
 				pulseCtx, stop := context.WithTimeout(runCtx, 3*time.Second)
-				_ = heartbeat(pulseCtx)
+				_ = heartbeat(pulseCtx, ticks%runtimeHeartbeatPruneEvery == 0)
 				stop()
 			}
 		}
@@ -453,6 +891,7 @@ func (s *Store) Close() error {
 	if s.stopRuntime != nil {
 		stopErr = s.stopRuntime()
 	}
+	s.closeArchiveCleanupWorker()
 	s.closeMailJourneyRecorder()
 	s.mailboxCache.close()
 	return errors.Join(stopErr, s.db.Close())
@@ -502,7 +941,7 @@ func (s *Store) execContext(ctx context.Context, query string, args ...any) (sql
 		defer s.recordSlowQuery(time.Now(), "exec")
 	}
 	result, err := s.db.ExecContext(ctx, s.rebind(query), args...)
-	if err == nil {
+	if err == nil && mailboxCoreWriteSQL(query) {
 		s.mailboxCache.bump()
 	}
 	return result, err
@@ -662,9 +1101,10 @@ func rebindPostgres(query string) string {
 		switch query[index] {
 		case '\'':
 			start := index
+			escapeString := start > 0 && (query[start-1] == 'E' || query[start-1] == 'e')
 			index++
 			for index < len(query) {
-				if query[index] == '\\' && index+1 < len(query) {
+				if escapeString && query[index] == '\\' && index+1 < len(query) {
 					index += 2
 					continue
 				}

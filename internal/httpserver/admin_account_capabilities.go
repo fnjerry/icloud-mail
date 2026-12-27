@@ -131,7 +131,7 @@ func buildAccountCapabilityFocusDTO(capability string, session store.CapabilityS
 	return dto
 }
 
-const capReconcileWatermarkTTL = time.Minute
+const capReconcileWatermarkTTL = 15 * time.Minute
 
 type capReconcileWatermark struct {
 	latestSourceNs int64
@@ -153,7 +153,7 @@ func (s *Server) reconcileStaleCapabilities(ctx context.Context) {
 	if now.Before(s.capReconcileNext) {
 		return
 	}
-	s.capReconcileNext = now.Add(30 * time.Second)
+	s.capReconcileNext = now.Add(60 * time.Second)
 	candidates, err := s.store.ListStaleCapabilityAccountIDs(ctx, now)
 	if err != nil || len(candidates) == 0 {
 		return
@@ -196,7 +196,7 @@ func (s *Server) invalidateCapabilityReconcile(accountID int64) {
 	s.capReconcileMu.Unlock()
 }
 
-func (s *Server) invalidateAccountRealtimeCaches(ctx context.Context, accountID int64) {
+func (s *Server) invalidateAccountRealtimeCaches(_ context.Context, accountID int64) {
 	if s == nil {
 		return
 	}
@@ -205,11 +205,6 @@ func (s *Server) invalidateAccountRealtimeCaches(ctx context.Context, accountID 
 	s.publicStatusMu.Lock()
 	s.publicStatusUntil = time.Time{}
 	s.publicStatusMu.Unlock()
-	if accountID > 0 && s.familyService != nil {
-		readyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-		_, _ = s.familyService.GetAccountReadiness(readyCtx, accountID)
-		cancel()
-	}
 }
 
 func (s *Server) invalidateAuditRealtimeCaches(c *gin.Context, ctx context.Context, action, resourceType, resourceID string) {

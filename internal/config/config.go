@@ -24,14 +24,16 @@ const (
 )
 
 type Config struct {
-	Addr                 string
-	DatabaseURL          string
-	WebRoot              string
-	MasterKeyFile        string
-	MasterKeyRing        string
-	MasterKeyRingFile    string
-	ActiveKeyID          string
-	StrictSecretPerms    bool
+	Addr              string
+	DatabaseURL       string
+	WebRoot           string
+	MasterKeyFile     string
+	MasterKeyRing     string
+	MasterKeyRingFile string
+	ActiveKeyID       string
+	StrictSecretPerms bool
+	// EnableV2CryptoWrites permits writing the versioned key envelope and is
+	// required before selecting a non-primary active key or rejecting legacy tokens.
 	EnableV2CryptoWrites bool
 	RejectUnkeyedTokens  bool
 	// Emergency query-key compatibility expires 2027-01-05.
@@ -55,6 +57,7 @@ type Config struct {
 	SessionTTL                 time.Duration
 	PollInterval               time.Duration
 	IMAPIdleEnabled            bool
+	CNIMAPDirect               bool
 	MailOnDemandOnly           bool
 	IMAPFallbackInterval       time.Duration
 	IMAPTimeout                time.Duration
@@ -99,6 +102,39 @@ type Config struct {
 	NativeTimeout              time.Duration
 	CodeReplayWindow           time.Duration
 	LocalCodePollInterval      time.Duration
+}
+
+// HasBroadPrivateTrustedProxies reports whether trusted-proxy configuration
+// delegates a whole private or special-use network instead of a narrow host.
+func HasBroadPrivateTrustedProxies(cfg Config) bool {
+	for _, raw := range cfg.TrustedProxies {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if ip := net.ParseIP(raw); ip != nil {
+			continue
+		}
+		_, network, err := net.ParseCIDR(raw)
+		if err != nil {
+			continue
+		}
+		ones, bits := network.Mask.Size()
+		if ones == 0 || ones == bits {
+			continue
+		}
+		if bits == 32 {
+			if (network.Contains(net.ParseIP("10.0.0.1")) && ones <= 8) ||
+				(network.Contains(net.ParseIP("172.16.0.1")) && ones <= 12) ||
+				(network.Contains(net.ParseIP("192.168.0.1")) && ones <= 16) ||
+				(network.Contains(net.ParseIP("127.0.0.1")) && ones <= 8) {
+				return true
+			}
+		} else if bits == 128 && ones <= 7 && network.Contains(net.ParseIP("fc00::1")) {
+			return true
+		}
+	}
+	return false
 }
 
 func Load() (Config, error) {
@@ -168,6 +204,10 @@ func Load() (Config, error) {
 	netproxy.SetEnvDefaultEgress(defaultEgress)
 
 	var err error
+	if cfg.CNIMAPDirect, err = envBool(netproxy.EnvCNIMAPDirect, false); err != nil {
+		return Config{}, err
+	}
+	netproxy.SetCNIMAPDirect(cfg.CNIMAPDirect)
 	if cfg.StrictSecretPerms, err = envBool("ICLOUD_API_STRICT_SECRET_PERMS", false); err != nil {
 		return Config{}, err
 	}

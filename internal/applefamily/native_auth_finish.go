@@ -23,7 +23,25 @@ import (
 func shouldRetryNativeDelegateTermsViaWeb(err error) bool {
 	if !errors.Is(err, applenative.ErrDelegateRejected) ||
 		isUnsupportedDeviceDelegateError(err) ||
-		applenative.IsNACRefreshFailedDelegateError(err) {
+		applenative.IsNACRefreshFailedDelegateError(err) ||
+		applenative.DelegatePartitionMismatchHint(err) {
+		return false
+	}
+	code := applenative.DelegateDiagnosticCode(err)
+	for _, suffix := range []string{
+		"_NOT_ICLOUD_ACCOUNT",
+		"_NOT_ACTIVATED",
+		"_ACCOUNT_LOCKED",
+		"_ACCOUNT_DISABLED",
+		"_DEVICE_ACCOUNT_LIMIT",
+		"_UNSUPPORTED_DEVICE",
+	} {
+		if strings.HasSuffix(code, suffix) {
+			return false
+		}
+	}
+	switch applenative.DelegateUpstreamReason(err) {
+	case "not_icloud_account", "not_activated", "mail_not_activated", "account_locked", "server_blocking_signin", "wrong_partition", "device_account_limit", "unsupported_device":
 		return false
 	}
 	_, nacReason, _ := applenative.DelegateNACDiagnostics(err)
@@ -34,6 +52,29 @@ func shouldRetryNativeDelegateTermsViaWeb(err error) bool {
 		return applenative.IsUnprovenInvalidMacIdentityDelegateError(err)
 	}
 	return true
+}
+
+func resolveNativeDelegateTermsRegion(err error, fallbackRegion string) string {
+	if origin := applenative.DelegateAttemptedOrigin(err); origin != "" {
+		if strings.HasSuffix(origin, ".icloud.com.cn") {
+			return "cn"
+		}
+		return "global"
+	}
+	return fallbackRegion
+}
+
+func isFatalTermsBridgeError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return stopDelegateActivation(err) ||
+		matchesAccountRiskStateError(err) ||
+		errors.Is(err, applenative.ErrInvalidCredentials) ||
+		errors.Is(err, apple.ErrAuthentication) ||
+		errors.Is(err, hmesync.ErrCredentialsInvalid) ||
+		errors.Is(err, hmesync.ErrRateLimited) ||
+		apple.IsRateLimited(err)
 }
 
 func sameNativeRootCheckpoint(a, b domain.NativeSessionSecrets) bool {
@@ -339,7 +380,7 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 		state, loginErr := loginAfter2FA()
 		if errors.Is(loginErr, applenative.ErrAccountRepairRequired) {
 			if repairBridge := s.accountRepairBridge(); repairBridge != nil {
-				if paceErr := s.WaitSensitiveOpPace(ctx, ch.account.ID); paceErr != nil {
+				if paceErr := s.WaitSensitiveOpPaceForAccount(ctx, ch.account); paceErr != nil {
 					return NativeAuthResult{}, paceErr
 				}
 				res, bridgeErr := repairBridge.BridgeStartAccountRepair(ctx, ch.adminID, ch.account.ID, string(plainPassword), false, ch.localCodeEligible, riskRegion, "")
@@ -429,7 +470,7 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 	if err != nil {
 		return NativeAuthResult{}, err
 	}
-	if paceErr := s.WaitSensitiveOpPace(ctx, ch.account.ID); paceErr != nil {
+	if paceErr := s.WaitSensitiveOpPaceForAccount(ctx, ch.account); paceErr != nil {
 		return NativeAuthResult{}, paceErr
 	}
 	state := ch.state
@@ -466,7 +507,7 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 			bootstrappedMailbox = existing
 			return nil
 		}
-		if paceErr := s.WaitSensitiveOpPace(ctx, ch.account.ID); paceErr != nil {
+		if paceErr := s.WaitSensitiveOpPaceForAccount(ctx, ch.account); paceErr != nil {
 			return paceErr
 		}
 		claimedMail, nativeMailErr := s.bootstrapFirstICloudMailboxNatively(ctx, account, state, ch.transport, activeHeaders, ch.client.Headers, &delegate)
@@ -504,7 +545,7 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 				plainPassword = dec
 			}
 		}
-		if paceErr := s.WaitSensitiveOpPace(ctx, ch.account.ID); paceErr != nil {
+		if paceErr := s.WaitSensitiveOpPaceForAccount(ctx, ch.account); paceErr != nil {
 			return paceErr
 		}
 		bootDelegate, claimedMail, bootErr := s.bootstrapFirstICloudMailboxForNativeLogin(
@@ -575,10 +616,11 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 					plainPassword = dec
 				}
 			}
-			if paceErr := s.WaitSensitiveOpPace(ctx, ch.account.ID); paceErr != nil {
+			if paceErr := s.WaitSensitiveOpPaceForAccount(ctx, ch.account); paceErr != nil {
 				return NativeAuthResult{}, paceErr
 			}
-			if accepted, termsErr := repairBridge.BridgeAcceptTermsPre2FA(ctx, account.ID, string(plainPassword), riskRegion, ""); termsErr == nil && accepted {
+			termsRegion := resolveNativeDelegateTermsRegion(err, riskRegion)
+			if accepted, termsErr := repairBridge.BridgeAcceptTermsPre2FA(ctx, account.ID, string(plainPassword), termsRegion, ""); termsErr == nil && accepted {
 				if freshHeaders, hErr := ch.client.Headers(ctx); hErr == nil {
 					var retryErr error
 					delegate, retryErr = s.loginNativeDelegates(ctx, account, state, ch.transport, freshHeaders, ch.client)
@@ -600,7 +642,7 @@ func (s *Service) finishNativeLogin(ctx context.Context, ch *nativeChallenge) (N
 				} else if stopDelegateActivation(hErr) {
 					err = hErr
 				}
-			} else if stopDelegateActivation(termsErr) {
+			} else if isFatalTermsBridgeError(termsErr) {
 				err = termsErr
 			} else if termsErr != nil {
 				slog.WarnContext(ctx, "apple_native_pre2fa_terms_bridge_failed",
@@ -705,29 +747,7 @@ func (s *Service) fuseAutoLoginAfterNativeAuth(ctx context.Context, account doma
 		existing, err := repo.GetAccountAutoLoginConfig(ctx, acc.ID)
 		switch {
 		case errors.Is(err, store.ErrNotFound) || errors.Is(err, sql.ErrNoRows):
-			creds := secure.AccountAutoLoginCredentials{
-				Password:             string(rawPassword),
-				CodeSource:           domain.AutoLoginCodeSourceTrustedDeviceLocal,
-				WebChannelPolicy:     domain.AutoLoginWebChannelPolicyOnDemand,
-				DeviceOnboardPending: false,
-			}
-			defer func() { creds = secure.AccountAutoLoginCredentials{} }()
-			box, encErr := s.cipher.EncryptAccountAutoLoginV2(acc.ID, accountAppleLoginID(acc), creds)
-			if encErr != nil {
-				return encErr
-			}
-			cfg := domain.AccountAutoLoginConfig{
-				AccountID:             acc.ID,
-				Enabled:               acc.Enabled,
-				Region:                region,
-				CodeSource:            domain.AutoLoginCodeSourceTrustedDeviceLocal,
-				CredentialsCiphertext: box,
-				Revision:              0,
-			}
-			if saveErr := repo.UpdateAccountAutoLoginConfig(ctx, cfg); saveErr != nil {
-				return saveErr
-			}
-			notify = true
+			// 普通手动原生登录（onboarding == false）绝不静默新建自动登录配置、持久化密码或擅自开启自动登录。
 			return nil
 		case err != nil:
 			return err
@@ -761,7 +781,8 @@ func (s *Service) fuseAutoLoginAfterNativeAuth(ctx context.Context, account doma
 			notify = acc.Enabled
 			return nil
 		}
-		if (existing.Enabled || !acc.Enabled) && strings.TrimSpace(creds.Password) == "" {
+		// 仅在账号与自动登录均已显式启用时，才允许补充/刷新已启用自动登录配置中的缺失密码。
+		if existing.Enabled && acc.Enabled && strings.TrimSpace(creds.Password) == "" {
 			creds.Password = string(rawPassword)
 			box, encErr := s.cipher.EncryptAccountAutoLoginV2(acc.ID, accountAppleLoginID(acc), creds)
 			if encErr != nil {
@@ -832,7 +853,6 @@ func (s *Service) trySyncDeviceCredentialsInPlace(ctx context.Context, accountID
 }
 
 func (s *Service) recordAccountLockedOnExpiredNativeSession(ctx context.Context, account domain.Account) {
-	s.RecordAccountRiskOutcome(ctx, account, "", applenative.ErrAccountLocked)
 	_ = s.withAccountLock(ctx, account.ID, func() error {
 		cur, err := s.repo.GetNativeSession(ctx, account.ID)
 		if err != nil || cur.Status == "authenticated" || cur.LastErrorCode == applenative.ErrAccountLocked.Error() {

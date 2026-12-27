@@ -201,99 +201,6 @@ func (s *Store) UpdateForwardRoute(ctx context.Context, r ForwardRoute) (Forward
 	return r, err
 }
 
-func (s *Store) DeleteForwardRoute(ctx context.Context, accountID, routeID int64) error {
-	tx, err := s.beginAddressNamespaceTx(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	r, err := scanForwardRoute(s.txQueryRowContext(ctx, tx, `SELECT `+forwardRouteColumns+` FROM forward_routes WHERE account_id=? AND id=?`, accountID, routeID))
-	if err != nil {
-		return err
-	}
-	if r.State == ForwardRouteActive || r.State == ForwardRouteSwitching || r.State == ForwardRouteDraining {
-		return ErrForwardRouteState
-	}
-	if _, err = s.txExecContext(ctx, tx, `DELETE FROM forward_routes WHERE account_id=? AND id=?`, accountID, routeID); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-func (s *Store) MarkForwardRouteVerified(ctx context.Context, accountID, routeID int64) (ForwardRoute, error) {
-	tx, err := s.beginAddressNamespaceTx(ctx)
-	if err != nil {
-		return ForwardRoute{}, err
-	}
-	defer tx.Rollback()
-	r, err := scanForwardRoute(s.txQueryRowContext(ctx, tx, `SELECT `+forwardRouteColumns+` FROM forward_routes WHERE account_id=? AND id=?`, accountID, routeID))
-	if err != nil {
-		return r, err
-	}
-	if r.State == ForwardRouteSwitching || r.State == ForwardRouteActive || r.State == ForwardRouteDraining || r.State == ForwardRouteRetired {
-		return r, ErrForwardRouteState
-	}
-	now := s.now()
-	next, err := s.nextAccountVersion(timestamp(r.UpdatedAt))
-	if err != nil {
-		return r, err
-	}
-	if _, err = s.txExecContext(ctx, tx, `UPDATE forward_routes SET state='verified',verified_at=?,last_error_message='',updated_at=? WHERE account_id=? AND id=?`, timestamp(now), next, accountID, routeID); err != nil {
-		return r, err
-	}
-	if err = tx.Commit(); err != nil {
-		return r, err
-	}
-	return s.GetForwardRoute(ctx, accountID, routeID)
-}
-
-func (s *Store) StartForwardRouteSwitch(ctx context.Context, accountID, routeID int64) (ForwardRoute, error) {
-	tx, err := s.beginAddressNamespaceTx(ctx)
-	if err != nil {
-		return ForwardRoute{}, err
-	}
-	defer tx.Rollback()
-	if err = s.lockAccountForUpdate(ctx, tx, accountID); err != nil {
-		return ForwardRoute{}, err
-	}
-	r, err := scanForwardRoute(s.txQueryRowContext(ctx, tx, `SELECT `+forwardRouteColumns+` FROM forward_routes WHERE account_id=? AND id=?`, accountID, routeID))
-	if err != nil {
-		return r, err
-	}
-	if r.State == ForwardRouteSwitching {
-		return r, nil
-	}
-	if r.State != ForwardRouteVerified || r.VerifiedAt == nil {
-		return r, ErrForwardRouteState
-	}
-	var busy bool
-	if err = s.txQueryRowContext(ctx, tx, `SELECT EXISTS(SELECT 1 FROM forward_routes WHERE account_id=? AND state='switching' AND id<>?)`, accountID, routeID).Scan(&busy); err != nil {
-		return r, err
-	}
-	if busy {
-		return r, ErrForwardRouteState
-	}
-	var previous string
-	err = s.txQueryRowContext(ctx, tx, `SELECT target_email FROM forward_routes WHERE account_id=? AND state='active'`, accountID).Scan(&previous)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return r, err
-	}
-	if previous == "" {
-		previous = r.PreviousTargetEmail
-	}
-	next, err := s.nextAccountVersion(timestamp(r.UpdatedAt))
-	if err != nil {
-		return r, err
-	}
-	if _, err = s.txExecContext(ctx, tx, `UPDATE forward_routes SET state='switching',previous_target_email=?,last_error_message='',updated_at=? WHERE account_id=? AND id=?`, previous, next, accountID, routeID); err != nil {
-		return r, err
-	}
-	if err = tx.Commit(); err != nil {
-		return r, err
-	}
-	return s.GetForwardRoute(ctx, accountID, routeID)
-}
-
 // ActivateForwardRoute commits only after the service confirms the remote
 // target. The previous source is retained for its independent draining worker.
 func (s *Store) ActivateForwardRoute(ctx context.Context, accountID, routeID int64, previousTarget string, receiverID *int64, drainUntil time.Time) (result ForwardRoute, err error) {
@@ -418,9 +325,20 @@ func (s *Store) prepareForwardReceiverSwitchTx(ctx context.Context, tx *sql.Tx, 
 		if _, err := s.txExecContext(ctx, tx, `INSERT INTO receiver_imap_sync_states(receiver_id,source_version,account_id,uid_validity,last_uid,updated_at,active_window_since)
 			SELECT r.id,r.source_version,s.account_id,s.uid_validity,s.last_uid,s.updated_at,COALESCE(w.since_at,0)
 			FROM mail_receivers r JOIN imap_sync_states s ON s.account_id=?
-			LEFT JOIN imap_active_windows w ON w.account_id=s.account_id AND w.uid_validity=s.uid_validity WHERE r.id=?
+			LEFT JOIN imap_active_windows w ON w.account_id=s.account_id AND w.uid_validity=s.uid_validity WHERE r.id=? AND r.shared=FALSE
 			ON CONFLICT(receiver_id,source_version) DO UPDATE SET uid_validity=excluded.uid_validity,last_uid=excluded.last_uid,updated_at=excluded.updated_at,active_window_since=excluded.active_window_since
 			WHERE NOT EXISTS(SELECT 1 FROM mail_receivers WHERE id=excluded.receiver_id AND shared=TRUE)`, accountID, *oldID); err != nil {
+			return err
+		}
+		// Snapshot the shared receiver's current cursor at switch time into the
+		// departing member's isolated forward_drain_sync_states row so initial
+		// drain starts from the exact cutover watermark rather than falling back
+		// to a truncated recent window or racing with post-switch shared syncs.
+		if _, err := s.txExecContext(ctx, tx, `INSERT INTO forward_drain_sync_states(account_id,receiver_id,source_version,uid_validity,last_uid,updated_at,active_window_since)
+			SELECT ?,r.id,r.source_version,s.uid_validity,s.last_uid,s.updated_at,0
+			FROM mail_receivers r JOIN shared_receiver_sync_states s ON s.receiver_id=r.id AND s.source_version=r.source_version
+			WHERE r.id=? AND r.shared=TRUE
+			ON CONFLICT(account_id,receiver_id,source_version) DO UPDATE SET uid_validity=excluded.uid_validity,last_uid=excluded.last_uid,updated_at=excluded.updated_at,active_window_since=excluded.active_window_since`, accountID, *oldID); err != nil {
 			return err
 		}
 	}

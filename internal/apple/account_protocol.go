@@ -11,11 +11,14 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/net/publicsuffix"
 )
 
 // Protocol reference: q1953258942/iCloud-Privacy-Mail, commit 3a839c7a.
@@ -148,6 +151,107 @@ func (c *Client) accountLoginCall(ctx context.Context, s *AccountSession, path s
 	return c.accountCallPolicy(ctx, s, http.MethodPost, accountAuth+path, payload, headers, allowConflict, true)
 }
 
+func effectiveURLPort(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	default:
+		return ""
+	}
+}
+
+func computeSecFetchSite(originOrReferer, targetURL string) string {
+	src, err1 := url.Parse(strings.TrimSpace(originOrReferer))
+	dst, err2 := url.Parse(strings.TrimSpace(targetURL))
+	if err1 != nil || err2 != nil || src == nil || dst == nil {
+		return "cross-site"
+	}
+	srcScheme := strings.ToLower(strings.TrimSpace(src.Scheme))
+	dstScheme := strings.ToLower(strings.TrimSpace(dst.Scheme))
+	srcHost := normalizeCookieDomain(src.Hostname())
+	dstHost := normalizeCookieDomain(dst.Hostname())
+	if srcScheme == "" || dstScheme == "" || srcHost == "" || dstHost == "" {
+		return "cross-site"
+	}
+	if srcScheme == dstScheme && srcHost == dstHost && effectiveURLPort(src) == effectiveURLPort(dst) {
+		return "same-origin"
+	}
+	if srcScheme != dstScheme {
+		return "cross-site"
+	}
+	if net.ParseIP(srcHost) != nil || net.ParseIP(dstHost) != nil {
+		if srcHost == dstHost {
+			return "same-site"
+		}
+		return "cross-site"
+	}
+	srcSite, errSrc := publicsuffix.EffectiveTLDPlusOne(srcHost)
+	dstSite, errDst := publicsuffix.EffectiveTLDPlusOne(dstHost)
+	if errSrc == nil && errDst == nil && strings.EqualFold(srcSite, dstSite) {
+		return "same-site"
+	}
+	return "cross-site"
+}
+
+func normalizeSecFetchHeaders(headers http.Header, targetURL string) {
+	if headers == nil {
+		return
+	}
+	if strings.EqualFold(headers.Get("Sec-Fetch-Mode"), "navigate") {
+		headers.Del("Origin")
+		headers.Del("X-Requested-With")
+		if ref := strings.TrimSpace(headers.Get("Referer")); ref != "" {
+			headers.Set("Sec-Fetch-Site", computeSecFetchSite(ref, targetURL))
+		} else {
+			headers.Set("Sec-Fetch-Site", "none")
+		}
+		return
+	}
+	if origin := strings.TrimSpace(headers.Get("Origin")); origin != "" {
+		headers.Set("Sec-Fetch-Site", computeSecFetchSite(origin, targetURL))
+	}
+}
+
+func accountSessionFingerprintSeed(s *AccountSession) string {
+	if s == nil {
+		return ""
+	}
+	for _, candidate := range []string{s.AppleID, s.FrameID, s.SessionID} {
+		if v := strings.TrimSpace(candidate); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func isDeterministicBadCredentialsError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrAuthentication) ||
+		errors.Is(err, ErrAccountLocked) ||
+		errors.Is(err, ErrSignInRestricted) ||
+		errors.Is(err, ErrSecurityQuestionsPaused) {
+		return true
+	}
+	var appleErr *Error
+	if errors.As(err, &appleErr) && appleErr != nil {
+		switch strings.TrimSpace(appleErr.ServiceCode) {
+		case "-20101", "-22406", "-20209", "-20283", "-20751":
+			return true
+		}
+	}
+	return false
+}
+
 func isApprovedAccountHost(host string) bool {
 	switch host {
 	case "idmsa.apple.com", "appleid.apple.com", "appleid.apple.com.cn", "account.apple.com", "account.apple.com.cn":
@@ -190,7 +294,14 @@ func (c *Client) accountCallPolicy(ctx context.Context, s *AccountSession, metho
 			return nil, reqErr
 		}
 		req.Header = headers.Clone()
-		applyAccountPersonaHeaders(req.Header, accountPersonaFromContextForSession(ctx, s.Region, s.CountryCode), time.Now())
+		normalizeSecFetchHeaders(req.Header, u.String())
+		applyAccountPersonaHeadersWithSeed(
+			req.Header,
+			accountPersonaFromContextForSession(ctx, s.Region, s.CountryCode),
+			accountSessionFingerprintSeed(s),
+			AccountDeviceModelFromContext(ctx),
+			time.Now(),
+		)
 		return req, nil
 	}
 	resp, err := doAppleWithTransientRetry(ctx, client, idempotent, buildReq)
@@ -290,6 +401,23 @@ func (c *Client) accountCallPolicy(ctx context.Context, s *AccountSession, metho
 
 func accountResponseError(r responseData, kind error) *Error {
 	e := r.operationError("account API", kind, nil)
+	// A cookie diagnostic must never mask a second sign-in rejection.
+	if r.status == http.StatusBadRequest && accountCookieRejected(e) {
+		var body accountCreationErrorEnvelope
+		if json.Unmarshal(r.body, &body) != nil || body.IneligibilityReason != "" {
+			e.ServiceCode = ""
+		} else {
+			for _, raw := range body.codes() {
+				if code := serviceCodeValue(raw); code != "" && code != "0" && code != e.ServiceCode {
+					e.ServiceCode = safeAccountServiceCode(code)
+					if accountCookieRejected(e) {
+						e.ServiceCode = ""
+					}
+					break
+				}
+			}
+		}
+	}
 	var envelope struct {
 		IneligibilityReason string `json:"ineligibilityReason"`
 	}
@@ -424,39 +552,35 @@ func (c *Client) SignInAccount(ctx context.Context, appleID, password string, re
 		password = ""
 	}()
 	s, pending, err := c.signInAccountAttempt(ctx, appleID, password, region, previous)
-	if err != nil && ctx.Err() == nil && previous != nil && (len(previous.Cookies) > 0 || strings.TrimSpace(previous.TrustToken) != "") {
-		var appleErr *Error
-		if errors.As(err, &appleErr) && appleErr.StatusCode == http.StatusBadRequest && !errors.Is(err, ErrSignInRestricted) && !errors.Is(err, ErrAccountLocked) {
-			hasTrust := strings.TrimSpace(previous.TrustToken) != ""
-			// When stale cookies caused HTTP 400, first retry with cookies/SCNT
-			// cleared while preserving TrustToken to avoid unnecessary 2FA prompts.
-			if len(previous.Cookies) > 0 && hasTrust {
-				cleanWithTrust := &AccountSession{
-					AppleID:     previous.AppleID,
-					Region:      previous.Region,
-					CountryCode: previous.CountryCode,
-					TrustToken:  previous.TrustToken,
-				}
-				s, pending, err = c.signInAccountAttempt(ctx, appleID, password, region, cleanWithTrust)
-				if err == nil || ctx.Err() != nil {
-					return s, pending, err
-				}
-				var retryErr *Error
-				if !(errors.As(err, &retryErr) && retryErr.StatusCode == http.StatusBadRequest && !errors.Is(err, ErrSignInRestricted) && !errors.Is(err, ErrAccountLocked)) {
-					return s, pending, err
-				}
-			}
-			// Fallback without TrustToken only if retrying with TrustToken still
-			// returned HTTP 400 (or no TrustToken was present initially).
-			cleanPrev := &AccountSession{
-				AppleID:     previous.AppleID,
-				Region:      previous.Region,
-				CountryCode: previous.CountryCode,
-			}
-			return c.signInAccountAttempt(ctx, appleID, password, region, cleanPrev)
-		}
+	if err == nil || pending || ctx.Err() != nil || previous == nil || len(previous.Cookies) == 0 ||
+		!strings.EqualFold(previous.AppleID, s.AppleID) || !accountCookieRejected(err) {
+		return s, pending, err
 	}
-	return s, pending, err
+	delay := 200 * time.Millisecond
+	if n, randomErr := cryptorand.Int(cryptorand.Reader, big.NewInt(201)); randomErr == nil {
+		delay += time.Duration(n.Int64()) * time.Millisecond
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return s, false, ctx.Err()
+	case <-timer.C:
+	}
+	clean := &AccountSession{AppleID: previous.AppleID, Region: previous.Region, CountryCode: previous.CountryCode, TrustToken: previous.TrustToken}
+	return c.signInAccountAttempt(ctx, appleID, password, region, clean)
+}
+
+func accountCookieRejected(err error) bool {
+	e, ok := err.(*Error)
+	if !ok || e.StatusCode != http.StatusBadRequest || e.Kind != ErrService || e.RetryAfter > 0 || e.Err != nil {
+		return false
+	}
+	switch strings.ToUpper(strings.TrimSpace(e.ServiceCode)) {
+	case "COOKIE_EXPIRED", "EXPIRED_COOKIE", "INVALID_COOKIE", "SESSION_COOKIE_EXPIRED":
+		return true
+	}
+	return false
 }
 
 func (c *Client) signInAccountAttempt(ctx context.Context, appleID, password string, region Region, previous *AccountSession) (AccountSession, bool, error) {
@@ -504,10 +628,12 @@ func (c *Client) signInAccountAttempt(ctx context.Context, appleID, password str
 	h = accountHeaders(s, true)
 	h.Set("Accept", "text/html,application/xhtml+xml")
 	h.Del("Content-Type")
+	h.Del("Origin")
+	h.Del("X-Requested-With")
 	h.Set("Referer", accountPortal+"/")
 	h.Set("Sec-Fetch-Dest", "iframe")
 	h.Set("Sec-Fetch-Mode", "navigate")
-	h.Set("Sec-Fetch-Site", "same-site")
+	h.Set("Sec-Fetch-Site", computeSecFetchSite(accountPortal+"/", accountAuth))
 	r, err = c.accountCall(ctx, &s, http.MethodGet, accountAuth+"/authorize/signin?"+q.Encode(), nil, h, false)
 	if err != nil {
 		return s, false, err
@@ -567,12 +693,14 @@ func (c *Client) signInAccountAttempt(ctx context.Context, appleID, password str
 	if initChallenge := strings.TrimSpace(r.header.Get("X-Apple-HC-Challenge")); initChallenge != "" {
 		challenge = initChallenge
 	}
-	hc, err := accountHashcash(ctx, bits, challenge)
-	if err != nil {
-		return s, false, err
-	}
 	h = accountHeaders(s, true)
-	h.Set("X-Apple-HC", hc)
+	if bits > 0 && strings.TrimSpace(challenge) != "" {
+		hc, hcErr := accountHashcash(ctx, bits, challenge)
+		if hcErr != nil {
+			return s, false, hcErr
+		}
+		h.Set("X-Apple-HC", hc)
+	}
 	trustTokens := []string{}
 	if s.TrustToken != "" {
 		trustTokens = append(trustTokens, s.TrustToken)
@@ -596,6 +724,9 @@ func (c *Client) signInAccountAttempt(ctx context.Context, appleID, password str
 		h.Set("Accept", "text/html")
 		h.Del("Origin")
 		h.Del("Content-Type")
+		h.Del("X-Requested-With")
+		h.Set("Sec-Fetch-Dest", "document")
+		h.Set("Sec-Fetch-Mode", "navigate")
 		options, readErr := c.accountCall(ctx, &s, http.MethodGet, accountAuth, nil, h, false)
 		s.Verification = decodeWebVerification(options.body)
 		mergeTrustedDeviceMeta(s.Verification, initial)

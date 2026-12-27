@@ -5,9 +5,10 @@
     <div class="creation-job-panel__controls">
       <el-input-number v-model="count" :min="1" :max="100" :controls="false" :aria-label="tt('创建数量', 'Count to create')" :disabled="active || starting" />
       <el-select v-model="channel" class="creation-job-panel__channel" :aria-label="tt('创建通道', 'Creation channel')" :disabled="active || starting || probing">
-        <el-option :label="tt('自动选择通道', 'Auto channel')" value="auto" />
-        <el-option :label="tt('Apple Account 新通道', 'Apple Account (new)')" value="apple_account" />
-        <el-option :label="tt('iCloud 网页旧通道', 'iCloud Web (legacy)')" value="icloud_web" />
+        <el-option :label="tt('原生设备优先（自动）', 'Native Device First (Auto)')" value="auto" />
+        <el-option :label="tt('Apple 原生设备通道（推荐）', 'Apple Native Device (Recommended)')" value="apple_native" />
+        <el-option :label="tt('Apple Account 网页回退', 'Apple Account Web (Fallback)')" value="apple_account" />
+        <el-option :label="tt('iCloud 网页旧回退', 'iCloud Web (Legacy Fallback)')" value="icloud_web" />
       </el-select>
       <el-button :loading="probing" :disabled="probing || starting || job?.status === 'running' || !ready || !accountEnabled || !webAuthenticated || connectionBusy" @click="probe">{{ tt("手动探测 1 个", "Probe 1 Now") }}</el-button>
       <el-button v-if="active" :loading="stopping" @click="stop">{{ tt("停止后续创建", "Stop Remaining") }}</el-button>
@@ -40,7 +41,7 @@
     <span v-if="job?.status === 'waiting'" class="creation-job-panel__cooldown-hint">{{ tt("冷却期间仍可点“手动探测 1 个”，不受本地额度限制。", "While cooling down you can still use “Probe 1 Now”; it bypasses local quota.") }}</span>
     <details class="creation-job-panel__budget-details">
       <summary>{{ tt("创建节奏与配额说明", "Rate & Quota Rules") }}</summary>
-      <p>{{ tt("手动批量创建和单次探测均不使用本地创建额度，成功后立即继续；自动计划每主号每小时最多 23 次（Apple Account 新通道 19 次、iCloud Web 旧通道 4 次），任务生命周期为 7 天。", "Manual batch creation and single probes bypass local quota limits. Scheduled auto-fill runs up to 23 attempts/hour per primary account (19 via Apple Account, 4 via iCloud Web) with a 7-day job lifecycle.") }}</p>
+      <p>{{ tt("默认优先使用 Apple 原生设备通道，网页通道作为自动回退。手动批量创建和单次探测均不使用本地创建额度，成功后立即继续；自动计划每主号每小时最多 23 次，任务生命周期为 7 天。", "Prefers the Apple native device channel with web channels as fallback. Manual batch creation and single probes bypass local quota limits; scheduled auto-fill runs up to 23 attempts/hour per primary account with a 7-day job lifecycle.") }}</p>
     </details>
     <RequestAlert v-if="error" :error="error" closable @close="error = null" />
     <div v-if="job && active" class="creation-job-panel__status" aria-live="polite">
@@ -83,7 +84,7 @@ const tt = (zh, en, params = {}) => (_i18n ? _i18n.tt(zh, en, params) : String(z
 const props = defineProps({ accountId: { type: [Number, String], required: true }, accountEnabled: Boolean, webAuthenticated: Boolean, connectionBusy: Boolean, csrfToken: { type: String, default: "" } });
 const emit = defineEmits(["busy", "operation-busy", "change"]);
 const count = ref(5), job = ref(null);
-const CHANNELS = ["auto", "apple_account", "icloud_web"];
+const CHANNELS = ["auto", "apple_native", "apple_account", "icloud_web"];
 const channel = ref("auto");
 function selectedChannel() { return CHANNELS.includes(channel.value) ? channel.value : "auto"; }
 // 等待态倒计时：仅在 waiting 且有 next_run_at 时每秒更新
@@ -233,14 +234,14 @@ const liveRefresh = createLiveRefresh(() => poll({ rethrowError: true }), {
   intervalMs: jobStatusPollIntervalMs,
 });
 function syncPolling() {
-  if (alive && !starting.value && !stopping.value && (active.value || !ready.value)) {
+  if (alive && !starting.value && (active.value || stopping.value || !ready.value)) {
     liveRefresh.start({ immediate: false });
   } else {
     liveRefresh.stop();
   }
 }
 async function poll({ rethrowError = false } = {}) {
-  if (!alive || starting.value || stopping.value || (!active.value && ready.value)) {
+  if (!alive || starting.value || (!active.value && !stopping.value && ready.value)) {
     syncPolling();
     return true;
   }
@@ -252,6 +253,7 @@ async function poll({ rethrowError = false } = {}) {
     job.value = next;
     ready.value = true;
     error.value = null;
+    if (!active.value) stopping.value = false;
     return true;
   } catch (e) {
     if (!current()) return true;
@@ -269,7 +271,12 @@ async function load() {
   try {
     const next = await getAliasCreationJob(props.accountId);
     if (!current()) return;
-    if (request === jobRequest) { job.value = next; ready.value = true; error.value = null; }
+    if (request === jobRequest) {
+      job.value = next;
+      ready.value = true;
+      error.value = null;
+      if (!active.value) stopping.value = false;
+    }
   } catch (e) { if (current()) error.value = e; }
   finally { if (current()) { loading.value = false; syncPolling(); } }
 }
@@ -278,9 +285,24 @@ async function start() {
   const n = Number(count.value);
   if (!Number.isInteger(n) || n < 1 || n > 100) { error.value = new Error(tt("数量应为 1-100 的整数", "Count must be an integer between 1 and 100")); return; }
   const current = guard(); ++jobRequest; liveRefresh.stop(); starting.value = true; error.value = null;
-  try { const next = await createAliasCreationJob(props.accountId, { count: n, channel: selectedChannel() }, props.csrfToken); if (current()) job.value = next; }
-  catch (e) { if (current()) { error.value = e; await poll(); } }
-  finally { if (current()) { starting.value = false; syncPolling(); } }
+  try {
+    const next = await createAliasCreationJob(props.accountId, { count: n, channel: selectedChannel() }, props.csrfToken);
+    if (current()) {
+      job.value = next;
+      starting.value = false;
+    }
+  } catch (e) {
+    if (current()) {
+      error.value = e;
+      starting.value = false;
+      await poll();
+    }
+  } finally {
+    if (current()) {
+      starting.value = false;
+      syncPolling();
+    }
+  }
 }
 async function probe() {
   if (probing.value || starting.value || !ready.value || job.value?.status === "running" || !props.accountEnabled || !props.webAuthenticated || props.connectionBusy) return;
@@ -299,8 +321,18 @@ async function probe() {
 async function stop() {
   if (!active.value || stopping.value) return;
   const current = guard(); ++jobRequest; liveRefresh.stop(); stopping.value = true; error.value = null;
-  try { const next = await stopAliasCreationJob(props.accountId, props.csrfToken); if (current()) job.value = next; }
-  catch (e) { if (current()) { error.value = e; stopping.value = false; } }
+  try {
+    const next = await stopAliasCreationJob(props.accountId, props.csrfToken);
+    if (current()) {
+      job.value = next;
+      if (!active.value) stopping.value = false;
+    }
+  } catch (e) {
+    if (current()) {
+      error.value = e;
+      stopping.value = false;
+    }
+  }
   if (current()) syncPolling();
 }
 watch(() => props.accountId, () => {

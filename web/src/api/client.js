@@ -1,11 +1,17 @@
 import { getCurrentLocale, t } from "../i18n/index.js";
 import { ADMIN_API_PREFIX } from "../utils/runtimePath.js";
 import {
-  cachedJsonFetch, clearApiCache, executeWithSwr, getApiCacheStats,
-  invalidateApiCache, invalidateMutation, isSwrMutationMethod, onSwrRevalidate,
+  DEFAULT_GET_TIMEOUT_MS, DEFAULT_MUTATION_TIMEOUT_MS, DIAGNOSTIC_SLOW_GET_TIMEOUT_MS, MEDIUM_SLOW_GET_TIMEOUT_MS,
+  cachedJsonFetch, clearApiCache, executeWithSwr, getApiCachePrincipal, getApiCacheStats,
+  invalidateApiCache, invalidateMutation, isSwrCacheableRequest, isSwrDedupeableRequest,
+  isSwrMutationMethod, onSwrRevalidate, resolveRequestTimeoutMs, setApiCachePrincipal,
 } from "./swrCache.js";
 
-export { cachedJsonFetch, clearApiCache, getApiCacheStats, invalidateApiCache, onSwrRevalidate };
+export {
+  DEFAULT_GET_TIMEOUT_MS, DEFAULT_MUTATION_TIMEOUT_MS, DIAGNOSTIC_SLOW_GET_TIMEOUT_MS, MEDIUM_SLOW_GET_TIMEOUT_MS,
+  cachedJsonFetch, clearApiCache, getApiCachePrincipal, getApiCacheStats,
+  invalidateApiCache, isSwrCacheableRequest, isSwrDedupeableRequest, onSwrRevalidate, resolveRequestTimeoutMs, setApiCachePrincipal,
+};
 
 let unauthorizedHandler = null;
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
@@ -44,6 +50,37 @@ function parseRetryAfterSeconds(rawValue) {
 
 export function setUnauthorizedHandler(handler) {
   unauthorizedHandler = typeof handler === "function" ? handler : null;
+}
+
+const NON_SESSION_AUTH_ERRORS = new Set([
+  "CURRENT_PASSWORD_INVALID",
+  "INVALID_CREDENTIALS",
+  "NATIVE_SESSION_EXPIRED",
+  "APPLE_CREDENTIALS_INVALID",
+  "APPLE_SESSION_EXPIRED",
+  "APPLE_HME_AUTH_FAILED",
+  "APPLE_STORE_EXPIRED",
+]);
+
+export function notifyUnauthorizedError(error, { handleUnauthorized = true, treatBare401AsSession = false } = {}) {
+  if (!error || Number(error.status) !== 401) return;
+  if (!NON_SESSION_AUTH_ERRORS.has(error.code)) {
+    clearApiCache("unauthorized");
+  }
+  const sessionInvalid =
+    error.code === "AUTH_REQUIRED" ||
+    error.code === "SESSION_EXPIRED" ||
+    (treatBare401AsSession && !NON_SESSION_AUTH_ERRORS.has(error.code));
+  if (sessionInvalid && handleUnauthorized && unauthorizedHandler) {
+    unauthorizedHandler(error);
+  }
+}
+
+export function resolveLocalizedEnvelopeMessage(envelope = {}, fallbackMessage = "", activeLocale = getCurrentLocale()) {
+  const localizedMsg = String(activeLocale || "").toLowerCase().startsWith("en")
+    ? envelope?.message_en || envelope?.message
+    : envelope?.message_zh || envelope?.message;
+  return resolveEnvelopeErrorMessage(localizedMsg, envelope?.details, fallbackMessage);
 }
 
 async function parsePayload(response) {
@@ -93,8 +130,8 @@ export async function apiRequest(path, options = {}) {
       }
       return data;
     } catch (error) {
-      if (error instanceof ApiError && error.status > 0 && error.status < 500 && error.status !== 401) {
-        invalidateApiCache({ method, path, reason: "mutation-settled" });
+      if (!(error instanceof ApiError && error.status === 401)) {
+        invalidateApiCache({ method, path, reason: "mutation-failed" });
       }
       throw error;
     }
@@ -108,6 +145,7 @@ export async function apiRequest(path, options = {}) {
       path,
       signal: options.signal,
       bypassCache: options.bypassCache,
+      bypassDedupe: options.bypassDedupe,
       cache: options.cache,
       freshTtlMs: options.freshTtlMs,
       staleTtlMs: options.staleTtlMs,
@@ -117,12 +155,14 @@ export async function apiRequest(path, options = {}) {
 }
 
 async function performTimedRequest(path, options = {}) {
-  const timeoutMs = options.timeoutMs ?? (String(options.method || "GET").toUpperCase() === "GET" ? 15_000 : 120_000);
-  const controller = new AbortController();
   const upstream = options.signal;
+  if (upstream?.aborted) {
+    throw new DOMException("Request aborted", "AbortError");
+  }
+  const timeoutMs = resolveRequestTimeoutMs(path, options);
+  const controller = new AbortController();
   const abort = () => controller.abort(upstream.reason);
-  if (upstream?.aborted) abort();
-  else upstream?.addEventListener("abort", abort, { once: true });
+  upstream?.addEventListener("abort", abort, { once: true });
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;
@@ -188,30 +228,17 @@ async function requestWithSignal(path, options = {}) {
   if (!response.ok) {
     const envelope = payload?.error || {};
     const fallback = fallbackHTTPError(response.status);
-    const localizedMsg = String(activeLocale || "").toLowerCase().startsWith("en")
-      ? envelope.message_en || envelope.message
-      : envelope.message_zh || envelope.message;
     const error = new ApiError({
       status: response.status,
       code: envelope.code || fallback.code,
-      message: resolveEnvelopeErrorMessage(localizedMsg, envelope.details, fallback.message),
+      message: resolveLocalizedEnvelopeMessage(envelope, fallback.message, activeLocale),
       requestId: envelope.request_id || response.headers.get("X-Request-ID") || "",
       fields: envelope.fields,
       details: envelope.details || null,
       data: payload?.data ?? null,
       retryAfterSeconds: parseRetryAfterSeconds(response.headers.get("Retry-After")),
     });
-    const nonSessionAuthErrors = new Set([
-      "CURRENT_PASSWORD_INVALID", "INVALID_CREDENTIALS", "NATIVE_SESSION_EXPIRED",
-      "APPLE_CREDENTIALS_INVALID", "APPLE_SESSION_EXPIRED", "APPLE_HME_AUTH_FAILED", "APPLE_STORE_EXPIRED",
-    ]);
-    if (response.status === 401 && !nonSessionAuthErrors.has(error.code)) {
-      clearApiCache("unauthorized");
-    }
-    const sessionInvalid = response.status === 401 && (error.code === "AUTH_REQUIRED" || error.code === "SESSION_EXPIRED");
-    if (sessionInvalid && handleUnauthorized && unauthorizedHandler) {
-      unauthorizedHandler(error);
-    }
+    notifyUnauthorizedError(error, { handleUnauthorized });
     throw error;
   }
 

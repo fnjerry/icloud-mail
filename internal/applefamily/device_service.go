@@ -7,12 +7,9 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
-	"fmt"
-	"maps"
 	"math/rand/v2"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -29,95 +26,7 @@ const (
 	apsKeepaliveJitterRatio  = 0.20
 )
 
-type anisetteHeadersCacheState struct {
-	mu            sync.Mutex
-	profileEpochs map[string]uint64
-	accountEpochs map[int64]uint64
-}
-
-var (
-	anisetteHeadersCache  anisetteHeadersCacheState
-	anisetteHeadersNow    = time.Now
-	apsKeepaliveRandFloat = rand.Float64
-)
-
-func invalidateAnisetteHeadersCache(profileKey string) {
-	if profileKey == "" {
-		return
-	}
-	anisetteHeadersCache.mu.Lock()
-	if anisetteHeadersCache.profileEpochs == nil {
-		anisetteHeadersCache.profileEpochs = make(map[string]uint64)
-	}
-	anisetteHeadersCache.profileEpochs[profileKey]++
-	anisetteHeadersCache.mu.Unlock()
-}
-
-// anisetteAccountEpoch 返回账号级失效纪元；用于在登出/换新/换代理时标记状态变更。
-func anisetteAccountEpoch(accountID int64) uint64 {
-	anisetteHeadersCache.mu.Lock()
-	defer anisetteHeadersCache.mu.Unlock()
-	return anisetteHeadersCache.accountEpochs[accountID]
-}
-
-func invalidateAnisetteHeadersCacheByAccount(accountID int64) {
-	if accountID < 1 {
-		return
-	}
-	anisetteHeadersCache.mu.Lock()
-	if anisetteHeadersCache.accountEpochs == nil {
-		anisetteHeadersCache.accountEpochs = make(map[int64]uint64)
-	}
-	anisetteHeadersCache.accountEpochs[accountID]++
-	anisetteHeadersCache.mu.Unlock()
-}
-
-func (s *Service) invalidateAnisetteHeadersCacheForAccount(ctx context.Context, accountID int64) {
-	invalidateAnisetteHeadersCacheByAccount(accountID)
-	if s == nil || s.repo == nil || s.cipher == nil || accountID < 1 {
-		return
-	}
-	account, err := s.repo.GetAccount(ctx, accountID)
-	if err != nil {
-		return
-	}
-	device, err := s.repo.GetNativeDevice(ctx, accountID)
-	if err != nil || device.DeviceCiphertext == "" {
-		return
-	}
-	identity, err := s.cipher.DecryptNativeDevice(accountID, device.DeviceCiphertext, accountAppleLoginID(account))
-	if err != nil || identity.IdentifierB64 == "" {
-		return
-	}
-	rawID, err := base64.StdEncoding.DecodeString(identity.IdentifierB64)
-	if err != nil || len(rawID) != 16 {
-		return
-	}
-	defer clear(rawID)
-	invalidateAnisetteHeadersCache(applenative.DeriveDeviceProfileKey(rawID))
-}
-
-// loadAnisetteHeadersCached 绝不缓存或跨请求复用含一次性 X-Apple-I-MD OTP 的头，
-// 每次调用均强制铸造新鲜 OTP 头，彻底消除 OTP 缓存重放风险。
-func loadAnisetteHeadersCached(ctx context.Context, _ string, _ int64, _ string, _ bool, fetch func() (map[string]string, error)) (map[string]string, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-	}
-	headers, err := fetch()
-	if err != nil {
-		return nil, err
-	}
-	return maps.Clone(headers), nil
-}
-
-func anisetteRegionKey(ctx context.Context) string {
-	if region, ok := ctx.Value(nativeRegionContextKey{}).(string); ok {
-		return strings.ToLower(strings.TrimSpace(region))
-	}
-	return ""
-}
+var apsKeepaliveRandFloat = rand.Float64
 
 type TrustedDeviceRegisterResult struct {
 	Registered           bool                        `json:"registered"`
@@ -258,15 +167,10 @@ func (s *Service) ensureDeviceIdentityOnce(ctx context.Context, account domain.A
 			return identity, err
 		}
 		identity = generated
+		identity.IdentityVersion = 3
+		identity.ProfileVersion = 3
 		if !hasAPS {
-			_, apsErr := s.repo.GetAppleAPSDevice(ctx, account.ID)
-			if readinessMissing(apsErr) {
-				if identity.IdentityVersion >= 3 {
-					identity.ProfileVersion = 3
-				} else {
-					identity.ProfileVersion = 2
-				}
-			} else if apsErr != nil {
+			if _, apsErr := s.repo.GetAppleAPSDevice(ctx, account.ID); apsErr != nil && !readinessMissing(apsErr) {
 				return identity, apsErr
 			}
 		}
@@ -307,15 +211,21 @@ func (s *Service) ensureDeviceIdentityOnce(ctx context.Context, account domain.A
 		return identity, ErrAuthRequired
 	}
 	digest := sha256.Sum256(raw)
-	ciphertext, err := s.cipher.EncryptNativeDevice(account.ID, identity, accountAppleLoginID(account))
-	if err != nil {
-		return identity, err
-	}
 	if provider == "" {
-		provider = "remote_v3"
+		provider = "sidecar_adi"
+		if s.sidecar == nil && len(s.cfg.AnisetteServers) > 0 {
+			provider = "remote_v3"
+		}
 	}
 	if previousErr == nil && (!hasAPS || provider == "") && previous.Provider != "" {
 		provider = previous.Provider
+	}
+	if provider == "sidecar_adi" && identity.AdiPBB64 != "" {
+		identity.AdiPBB64 = ""
+	}
+	ciphertext, err := s.cipher.EncryptNativeDevice(account.ID, identity, accountAppleLoginID(account))
+	if err != nil {
+		return identity, err
 	}
 	provisioned := identity.AdiPBB64 != "" || hasAPS && provider == "sidecar_adi"
 	hasCredential := hasAPS || identity.APSTokenB64 != ""
@@ -339,7 +249,6 @@ func (s *Service) resolveAnisetteHeaders(ctx context.Context, accountID int64, i
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	region := anisetteRegionKey(ctx)
 	useSidecar := device.Provider == "sidecar_adi" || errors.Is(err, sql.ErrNoRows) && s.sidecar != nil
 	if useSidecar {
 		if s.sidecar == nil {
@@ -354,23 +263,11 @@ func (s *Service) resolveAnisetteHeaders(ctx context.Context, accountID int64, i
 			if err != nil {
 				return nil, err
 			}
-			proxy, err := s.accountProxy(account)
-			if err != nil {
-				return nil, err
-			}
-			routeKey, _, _, err := normalizeFamilyProxyRoute(account, proxy)
-			if err != nil {
-				return nil, err
-			}
 			client, err := s.accountSidecar(ctx, account, identity)
 			if err != nil {
 				return nil, err
 			}
-			profileKey := applenative.DeriveDeviceProfileKey(rawID)
-			cacheKey := fmt.Sprintf("%s\x00acct=%d\x00provider=sidecar_adi\x00region=%s\x00route=%s", profileKey, accountID, region, routeKey)
-			rawHeaders, err := loadAnisetteHeadersCached(ctx, profileKey, accountID, cacheKey, true, func() (map[string]string, error) {
-				return client.GetHeaders(ctx, rawID, identity.SerialNumber, pushToken, applenative.ResolveDeviceHardwareProfile(identity))
-			})
+			rawHeaders, err := client.GetHeaders(ctx, rawID, identity.SerialNumber, pushToken, applenative.ResolveDeviceHardwareProfile(identity))
 			if err != nil {
 				return nil, err
 			}
@@ -383,30 +280,7 @@ func (s *Service) resolveAnisetteHeaders(ctx context.Context, accountID int64, i
 	}
 	s.attachReprovisionPersistence()
 	anisetteCtx := WithAnisetteAccountID(ctx, accountID)
-	profileKey := fmt.Sprintf("acct-%d", accountID)
-	if rawID, decErr := base64.StdEncoding.DecodeString(identity.IdentifierB64); decErr == nil && len(rawID) == 16 {
-		profileKey = applenative.DeriveDeviceProfileKey(rawID)
-		clear(rawID)
-	}
-	routeKey := "unknown"
-	cacheable := false
-	if account, accErr := s.repo.GetAccount(ctx, accountID); accErr == nil {
-		if proxy, pErr := s.accountProxy(account); pErr == nil {
-			if rk, _, _, rkErr := normalizeFamilyProxyRoute(account, proxy); rkErr == nil {
-				routeKey = rk
-				cacheable = true
-			}
-		}
-	}
-	var rawHeaders map[string]string
-	if cacheable {
-		cacheKey := fmt.Sprintf("%s\x00acct=%d\x00provider=remote_v3\x00region=%s\x00route=%s", profileKey, accountID, region, routeKey)
-		rawHeaders, err = loadAnisetteHeadersCached(anisetteCtx, profileKey, accountID, cacheKey, false, func() (map[string]string, error) {
-			return s.headers.Headers(anisetteCtx, accountID, identity, transport)
-		})
-	} else {
-		rawHeaders, err = s.headers.Headers(anisetteCtx, accountID, identity, transport)
-	}
+	rawHeaders, err := s.headers.Headers(anisetteCtx, accountID, identity, transport)
 	if err != nil {
 		return nil, err
 	}
@@ -433,9 +307,9 @@ func (s *Service) loadOrCreateNamedDeviceSecrets(ctx context.Context, account do
 		}
 		identity.PreferredDeviceName = strings.TrimSpace(name)
 	}
-	provider := "remote_v3"
-	if s.sidecar != nil {
-		provider = "sidecar_adi"
+	provider := "sidecar_adi"
+	if s.sidecar == nil && (rec.Provider == "remote_v3" || len(s.cfg.AnisetteServers) > 0) {
+		provider = "remote_v3"
 	}
 	identity, err = s.ensureDeviceIdentity(ctx, account, identity, provider, false)
 	if err != nil {
@@ -475,6 +349,7 @@ func (s *Service) provisionAPSMode(ctx context.Context, accountID, adminID int64
 	var rawID []byte
 	defer func() { clear(rawID) }()
 	alreadyReady := false
+	var stoppedWorker *apsWorker
 	err := s.withAccountLock(ctx, accountID, func() error {
 		var err error
 		account, err = s.apsAccount(ctx, accountID)
@@ -498,7 +373,7 @@ func (s *Service) provisionAPSMode(ctx context.Context, accountID, adminID int64
 				return nil
 			}
 		}
-		s.stopAPS(accountID, true)
+		stoppedWorker = s.detachAPSWorker(accountID, true)
 		identity, rawID, err = s.loadOrCreateDeviceSecrets(ctx, account)
 		if err != nil {
 			return err
@@ -513,6 +388,7 @@ func (s *Service) provisionAPSMode(ctx context.Context, accountID, adminID int64
 		}
 		return err
 	})
+	s.waitAPSWorkerStopped(stoppedWorker)
 	if err != nil {
 		return APSStatus{}, err
 	}
@@ -551,6 +427,7 @@ func (s *Service) provisionAPSMode(ctx context.Context, accountID, adminID int64
 		return APSStatus{}, err
 	}
 	identity.APSTokenB64 = base64.StdEncoding.EncodeToString(pushToken)
+	identity.AdiPBB64 = ""
 	nativeCiphertext, err := s.cipher.EncryptNativeDevice(accountID, identity, accountAppleLoginID(account))
 	if err != nil {
 		return APSStatus{}, err
@@ -686,7 +563,15 @@ func annotateCurrentVirtualDevices(devices []applenative.AccountDevice, serial, 
 }
 
 func (s *Service) RegisterTrustedDevice(ctx context.Context, accountID int64, deviceName string) (TrustedDeviceRegisterResult, error) {
-	result, err := s.registerTrustedDeviceOnce(ctx, accountID, deviceName, true)
+	return s.registerTrustedDevice(ctx, accountID, deviceName, false)
+}
+
+func (s *Service) registerTrustedDeviceIfIntended(ctx context.Context, accountID int64, deviceName string) (TrustedDeviceRegisterResult, error) {
+	return s.registerTrustedDevice(ctx, accountID, deviceName, true)
+}
+
+func (s *Service) registerTrustedDevice(ctx context.Context, accountID int64, deviceName string, requireActiveIntent bool) (TrustedDeviceRegisterResult, error) {
+	result, err := s.registerTrustedDeviceOnce(ctx, accountID, deviceName, true, requireActiveIntent)
 	if !errors.Is(err, applenative.ErrDeviceIdentityRequired) {
 		return result, err
 	}
@@ -697,13 +582,14 @@ func (s *Service) RegisterTrustedDevice(ctx context.Context, accountID int64, de
 	}
 	if current, readErr := s.repo.GetNativeSession(ctx, accountID); readErr == nil {
 		if recoverErr := s.recoverNativeSession(ctx, accountID, current.SessionCiphertext); recoverErr == nil {
-			return s.registerTrustedDeviceOnce(ctx, accountID, deviceName, true)
+			return s.registerTrustedDeviceOnce(ctx, accountID, deviceName, true, requireActiveIntent)
 		}
 	}
 	return result, err
 }
 
-func (s *Service) registerTrustedDeviceOnce(ctx context.Context, accountID int64, deviceName string, recordFailure bool) (TrustedDeviceRegisterResult, error) {
+func (s *Service) registerTrustedDeviceOnce(ctx context.Context, accountID int64, deviceName string, recordFailure bool, requireIntentOpt ...bool) (TrustedDeviceRegisterResult, error) {
+	requireActiveIntent := len(requireIntentOpt) > 0 && requireIntentOpt[0]
 	if _, err := deviceNameForProfile(deviceName, domain.NativeDeviceSecrets{}); err != nil {
 		return TrustedDeviceRegisterResult{}, applenative.ErrDeviceRegistration
 	}
@@ -714,19 +600,53 @@ func (s *Service) registerTrustedDeviceOnce(ctx context.Context, accountID int64
 		return TrustedDeviceRegisterResult{}, ErrAccountUnavailable
 	}
 	var result TrustedDeviceRegisterResult
-	err := func() (operationErr error) {
+	err := s.withDeviceOpPermit(ctx, accountID, func(ctx context.Context) (operationErr error) {
+		expectedAPSCiphertext := ""
+		checkIntentOnWrite := requireActiveIntent
 		defer func() {
+			if operationErr != nil && (ctx.Err() != nil || errors.Is(operationErr, store.ErrNativeAccountChanged)) {
+				// 当调用上下文已取消，或并发续证/解绑导致 CAS 冲突时，绝不反向回抢锁覆写错误状态。
+				return
+			}
+			if expectedAPSCiphertext == "" {
+				return
+			}
 			if recordFailure || operationErr == nil {
 				recCtx, recCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 				defer recCancel()
 				_ = s.withAccountLock(recCtx, accountID, func() error {
-					s.recordAPSRegistrationResult(recCtx, accountID, operationErr)
+					s.recordAPSRegistrationResult(recCtx, accountID, expectedAPSCiphertext, checkIntentOnWrite, operationErr)
 					return nil
 				})
 			}
 		}()
+		apsBefore, apsErr := s.repo.GetAppleAPSDevice(ctx, accountID)
+		if apsErr != nil {
+			if readinessMissing(apsErr) {
+				return ErrAPSNotConfigured
+			}
+			return apsErr
+		}
+		if !apsBefore.Enabled || strings.TrimSpace(apsBefore.Ciphertext) == "" || apsBefore.CertNotAfter.IsZero() || !apsBefore.CertNotAfter.After(s.now()) {
+			return ErrAPSNotConfigured
+		}
+		if requireActiveIntent && !apsBefore.DeviceRegistered && !apsBefore.RotationReregisterPending {
+			return store.ErrNativeAccountChanged
+		}
+		apsSecrets, decErr := s.cipher.DecryptAppleAPS(accountID, apsBefore.Ciphertext)
+		if decErr != nil {
+			return applenative.ErrAPSCredential
+		}
+		expectedAPSToken, tokErr := apsTokenFromHex(apsSecrets.PushTokenHex)
+		if tokErr != nil || len(expectedAPSToken) != 32 {
+			return ErrAPSNotConfigured
+		}
+		defer clear(expectedAPSToken)
+		expectedAPSCiphertext = apsBefore.Ciphertext
+		checkIntentOnWrite = requireActiveIntent || apsBefore.DeviceRegistered || apsBefore.RotationReregisterPending
+
 		ctx = withEgressObservation(ctx)
-		finish, err := s.guardAccountEgress(ctx, accountID)
+		ctx, finish, err := s.guardAccountEgress(ctx, accountID)
 		if err != nil {
 			return err
 		}
@@ -742,19 +662,16 @@ func (s *Service) registerTrustedDeviceOnce(ctx context.Context, accountID int64
 		if err != nil {
 			return applenative.ErrDeviceRegistration
 		}
-		if len(conn.creds.APSToken) != 32 {
-			return ErrAPSNotConfigured
-		}
 		gsaClient := s.deviceGSAClient(conn)
 		defer gsaClient.Close()
 		if err := s.withDeviceTokenUnlocked(ctx, conn, gsaClient, applenative.TokenHeartbeat, func(token string) error {
-			return gsaClient.RegisterDevice(ctx, conn.secrets.ADSID, token, deviceName, conn.creds.APSToken)
+			return gsaClient.RegisterDevice(ctx, conn.secrets.ADSID, token, deviceName, expectedAPSToken)
 		}); err != nil {
 			return err
 		}
 		now := s.now()
 		if err := s.withAccountLock(ctx, accountID, func() error {
-			return s.repo.UpdateAppleAPSRegistration(ctx, accountID, deviceName, now, accountAppleLoginID(conn.account), proxyRevision(conn.account))
+			return s.repo.UpdateAppleAPSRegistration(ctx, accountID, deviceName, now, expectedAPSCiphertext, checkIntentOnWrite, accountAppleLoginID(conn.account), proxyRevision(conn.account))
 		}); err != nil {
 			return err
 		}
@@ -810,7 +727,7 @@ func (s *Service) registerTrustedDeviceOnce(ctx context.Context, accountID int64
 			deviceListErr:        deviceListErr,
 		}
 		return nil
-	}()
+	})
 	if err == nil {
 		_, _ = s.MigrateLegacyTrustedDevice(ctx, accountID)
 	}
@@ -819,16 +736,11 @@ func (s *Service) registerTrustedDeviceOnce(ctx context.Context, accountID int64
 
 const apsRegistrationFailureMessage = "Apple 设备注册失败，请重新注册设备"
 
-func (s *Service) recordAPSRegistrationResult(ctx context.Context, accountID int64, registrationErr error) {
+func (s *Service) recordAPSRegistrationResult(ctx context.Context, accountID int64, expectedCiphertext string, requireIntent bool, registrationErr error) {
 	message := ""
 	if registrationErr != nil {
 		message = apsRegistrationFailureMessage
 	}
-	s.apsMu.Lock()
-	if worker := s.apsWorkers[accountID]; worker != nil {
-		worker.keepaliveError = message
-	}
-	s.apsMu.Unlock()
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	account, err := s.repo.GetAccount(writeCtx, accountID)
@@ -839,6 +751,19 @@ func (s *Service) recordAPSRegistrationResult(ctx context.Context, accountID int
 	if err != nil {
 		return
 	}
+	if expectedCiphertext != "" {
+		if !device.Enabled || device.Ciphertext != expectedCiphertext {
+			return
+		}
+		if requireIntent && !device.DeviceRegistered && !device.RotationReregisterPending {
+			return
+		}
+	}
+	s.apsMu.Lock()
+	if worker := s.apsWorkers[accountID]; worker != nil {
+		worker.keepaliveError = message
+	}
+	s.apsMu.Unlock()
 	if registrationErr == nil && device.LastError != apsRegistrationFailureMessage {
 		return
 	}
@@ -989,9 +914,9 @@ func (s *Service) removeTrustedDevicesOnce(ctx context.Context, accountID int64,
 		return TrustedDevicesRemoveResult{}, ErrAccountUnavailable
 	}
 	var result TrustedDevicesRemoveResult
-	err = func() (operationErr error) {
+	err = s.withDeviceOpPermit(ctx, accountID, func(ctx context.Context) (operationErr error) {
 		ctx = withEgressObservation(ctx)
-		finish, err := s.guardAccountEgress(ctx, accountID)
+		ctx, finish, err := s.guardAccountEgress(ctx, accountID)
 		if err != nil {
 			return err
 		}
@@ -1038,10 +963,40 @@ func (s *Service) removeTrustedDevicesOnce(ctx context.Context, accountID int64,
 
 		removedIDs := make([]string, 0, len(targets))
 		failed := make([]TrustedDeviceRemoveFailure, 0)
+		clearer, hasClearer := s.repo.(interface {
+			ClearAppleAPSRegistration(context.Context, int64, string, int64) error
+		})
 		for _, targetID := range targets {
+			var clearFatalErr error
 			delErr := s.withDeviceTokenUnlocked(ctx, conn, gsaClient, applenative.TokenAppleIDAuth, func(token string) error {
-				return gsaClient.RemoveAccountDevice(ctx, conn.secrets.ADSID, token, targetID)
+				if err := gsaClient.RemoveAccountDevice(ctx, conn.secrets.ADSID, token, targetID); err != nil {
+					return err
+				}
+				if _, isCurrent := currentDeviceIDs[targetID]; isCurrent {
+					// 当前设备上游移除成功瞬间即使用独立限时上下文持久清除 DB 登记意图，
+					// 防止后续 token 持久化或下一设备处理期间客户端取消导致登记意图残留。
+					if hasClearer {
+						clearCtx, clearCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+						clearErr := s.withAccountLock(clearCtx, accountID, func() error {
+							return clearer.ClearAppleAPSRegistration(clearCtx, accountID, accountAppleLoginID(conn.account), proxyRevision(conn.account))
+						})
+						clearCancel()
+						if clearErr != nil {
+							clearFatalErr = clearErr
+							return clearErr
+						}
+					}
+					s.apsMu.Lock()
+					if worker := s.apsWorkers[accountID]; worker != nil {
+						worker.keepaliveError = ""
+					}
+					s.apsMu.Unlock()
+				}
+				return nil
 			})
+			if clearFatalErr != nil {
+				return clearFatalErr
+			}
 			if delErr == nil {
 				removedIDs = append(removedIDs, targetID)
 				continue
@@ -1057,27 +1012,6 @@ func (s *Service) removeTrustedDevicesOnce(ctx context.Context, accountID int64,
 				Code:     trustedDeviceRemoveFailureCode(delErr),
 				Message:  trustedDeviceRemoveFailureMessage(delErr),
 			})
-		}
-
-		if removingCurrent {
-			removedCurrent := false
-			for _, id := range removedIDs {
-				if _, ok := currentDeviceIDs[id]; ok {
-					removedCurrent = true
-					break
-				}
-			}
-			if removedCurrent {
-				if clearer, ok := s.repo.(interface {
-					ClearAppleAPSRegistration(context.Context, int64, string, int64) error
-				}); ok {
-					if clearErr := s.withAccountLock(ctx, accountID, func() error {
-						return clearer.ClearAppleAPSRegistration(ctx, accountID, accountAppleLoginID(conn.account), proxyRevision(conn.account))
-					}); clearErr != nil {
-						return clearErr
-					}
-				}
-			}
 		}
 
 		updatedDevices, listErr := s.listDevicesForConnectionUnlocked(ctx, conn, gsaClient)
@@ -1110,7 +1044,7 @@ func (s *Service) removeTrustedDevicesOnce(ctx context.Context, accountID int64,
 			Failed:               failed,
 		}
 		return nil
-	}()
+	})
 	return result, err
 }
 
@@ -1156,23 +1090,17 @@ func (s *Service) apsDeviceKeepaliveLoop(w *apsWorker, stop <-chan struct{}) {
 func (s *Service) apsDeviceKeepalive(w *apsWorker) {
 	dev, err := s.repo.GetAppleAPSDevice(w.ctx, w.account.ID)
 	if err != nil {
-		s.setAPSKeepaliveError(w, "读取 Apple 设备注册信息失败")
+		if w.ctx.Err() == nil {
+			s.setAPSKeepaliveError(w, "读取 Apple 设备注册信息失败")
+		}
 		return
 	}
 	if !dev.DeviceRegistered {
 		return
 	}
 	hbCtx, cancel := context.WithTimeout(w.ctx, 30*time.Second)
-	_, err = s.RegisterTrustedDevice(hbCtx, w.account.ID, dev.DeviceName)
+	_, _ = s.registerTrustedDeviceIfIntended(hbCtx, w.account.ID, dev.DeviceName)
 	cancel()
-	if w.ctx.Err() != nil {
-		return
-	}
-	message := ""
-	if err != nil {
-		message = "Apple 设备定期注册失败，请重新注册设备"
-	}
-	s.setAPSKeepaliveError(w, message)
 }
 
 func (s *Service) setAPSKeepaliveError(w *apsWorker, message string) {

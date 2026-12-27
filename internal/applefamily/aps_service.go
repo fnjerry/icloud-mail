@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"math/rand/v2"
@@ -169,6 +168,7 @@ func (s *Service) apsPushToken(ctx context.Context, accountID int64, fallback st
 }
 
 func (s *Service) ImportAPS(ctx context.Context, accountID, adminID int64, value secure.AppleAPSSecrets) (APSStatus, error) {
+	var stoppedWorker *apsWorker
 	err := s.withAccountLock(ctx, accountID, func() error {
 		if len(value.CertificatePEM) > 24<<10 || len(value.PrivateKeyPEM) > 24<<10 {
 			return applenative.ErrAPSCredential
@@ -207,15 +207,17 @@ func (s *Service) ImportAPS(ctx context.Context, accountID, adminID int64, value
 		}, accountAppleLoginID(account), proxyRevision(account)); err != nil {
 			return err
 		}
-		s.stopAPS(accountID, true)
+		stoppedWorker = s.detachAPSWorker(accountID, true)
 		// A parked GSA flow must not retain a replaced APS token.
 		s.removeChallenge(accountID)
 		s.cancelMemberAdds(accountID)
 		return nil
 	})
+	s.waitAPSWorkerStopped(stoppedWorker)
 	if err != nil {
 		return APSStatus{}, err
 	}
+	s.notifyRuntimePlanChanged(accountID)
 	if s.runtimeManaged() {
 		_ = s.EnsureRuntimeOwner(ctx, accountID)
 	}
@@ -269,6 +271,10 @@ func (s *Service) listenAPS(w *apsWorker, dial applenative.APSDial, credentials 
 	var lastErr error
 	var routeKey string
 	for {
+		if s.IsPanicStopActive(w.ctx) {
+			lastErr, stopReason = ErrAntiBanPanicStop, "panic_stop"
+			break
+		}
 		if consecutiveFailures > 0 {
 			if err := s.accountRiskPause(w.ctx, w.account.ID); err != nil {
 				lastErr = err
@@ -373,6 +379,10 @@ func (s *Service) listenAPS(w *apsWorker, dial applenative.APSDial, credentials 
 		if w.ctx.Err() != nil {
 			break
 		}
+		if s.IsPanicStopActive(w.ctx) {
+			lastErr, stopReason = ErrAntiBanPanicStop, "panic_stop"
+			break
+		}
 		backoff = nextBackoff
 	}
 
@@ -432,14 +442,15 @@ func apsAutoApproveRetryDelay(attempt int, randFloat func() float64) time.Durati
 }
 
 func (s *Service) DisconnectAPS(ctx context.Context, accountID, adminID int64) (APSStatus, error) {
-	var result APSStatus
-	err := s.withAccountLock(ctx, accountID, func() error {
-		s.stopAPS(accountID, false)
-		var err error
-		result, err = s.GetAPSStatus(ctx, accountID, adminID)
-		return err
-	})
-	return result, err
+	var stoppedWorker *apsWorker
+	if err := s.withAccountLock(ctx, accountID, func() error {
+		stoppedWorker = s.detachAPSWorker(accountID, false)
+		return nil
+	}); err != nil {
+		return APSStatus{}, err
+	}
+	s.waitAPSWorkerStopped(stoppedWorker)
+	return s.GetAPSStatus(ctx, accountID, adminID)
 }
 
 func (s *Service) DeleteAPS(ctx context.Context, accountID int64) error {
@@ -447,9 +458,12 @@ func (s *Service) DeleteAPS(ctx context.Context, accountID int64) error {
 		var account domain.Account
 		var rawID []byte
 		var expectedDevice string
+		var stoppedWorker *apsWorker
 		defer func() { clear(rawID) }()
+		// 先在锁外停止在途 APS worker，防止与 worker 内部 RegisterTrustedDevice 抢占 accountLock 死锁。
+		s.stopAPS(accountID, true)
 		err := s.withFamilySourceLocks(ctx, accountID, 0, func() error {
-			s.stopAPS(accountID, true)
+			stoppedWorker = s.detachAPSWorker(accountID, true)
 			s.removeChallenge(accountID)
 			s.cancelMemberAdds(accountID)
 			s.clearAccountCircles(accountID)
@@ -479,6 +493,7 @@ func (s *Service) DeleteAPS(ctx context.Context, accountID int64) error {
 			}
 			return s.repo.DeleteAppleAPSDevice(ctx, accountID)
 		})
+		s.waitAPSWorkerStopped(stoppedWorker)
 		if err != nil || len(rawID) != 16 {
 			return err
 		}
@@ -509,7 +524,9 @@ func (s *Service) DeleteAPS(ctx context.Context, accountID int64) error {
 	})
 }
 
-func (s *Service) stopAPS(id int64, clearEvents bool) {
+// detachAPSWorker 在 apsMu 下递增启动序号、取消 worker，并按需摘除映射，绝不阻塞等待 worker.done。
+// 调用方必须在释放 accountLock 之后再调用 waitAPSWorkerStopped，以根治 AB-BA 死锁。
+func (s *Service) detachAPSWorker(id int64, clearEvents bool) *apsWorker {
 	s.apsMu.Lock()
 	if s.apsStartSeq == nil {
 		s.apsStartSeq = make(map[int64]uint64)
@@ -523,10 +540,49 @@ func (s *Service) stopAPS(id int64, clearEvents bool) {
 		}
 	}
 	s.apsMu.Unlock()
-	if worker != nil {
-		<-worker.done
-		s.expireWorkerApprovals(worker, "worker_stopped")
+	return worker
+}
+
+func (s *Service) waitAPSWorkerStopped(worker *apsWorker) {
+	if worker == nil {
+		return
 	}
+	<-worker.done
+	s.expireWorkerApprovals(worker, "worker_stopped")
+}
+
+func (s *Service) waitAPSWorkerStoppedContext(ctx context.Context, worker *apsWorker) error {
+	if worker == nil {
+		return nil
+	}
+	select {
+	case <-worker.done:
+		s.expireWorkerApprovals(worker, "worker_stopped")
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *Service) stopAPS(id int64, clearEvents bool) {
+	s.waitAPSWorkerStopped(s.detachAPSWorker(id, clearEvents))
+}
+
+// CancelAllAPSWorkers 幂等取消所有在途 APS 推送连接与重连循环（用于急停与停机）。
+func (s *Service) CancelAllAPSWorkers() {
+	if s == nil {
+		return
+	}
+	s.cancelAllAPSWorkers()
+}
+
+func (s *Service) cancelAllAPSWorkers() {
+	s.apsMu.Lock()
+	s.apsLifecycleGeneration++
+	for _, worker := range s.apsWorkers {
+		worker.cancel()
+	}
+	s.apsMu.Unlock()
 }
 
 func (s *Service) evictAPS(id int64, account domain.Account, err error) {
@@ -568,49 +624,6 @@ func (s *Service) closeAPS() {
 		<-worker.done
 		s.expireWorkerApprovals(worker, "worker_stopped")
 	}
-}
-
-func (s *Service) hasActiveLocalAuth(accountID int64) bool {
-	if len(s.activeLocalSignInWindowIDs(accountID)) > 0 {
-		return true
-	}
-	now := s.now()
-	s.challengeMu.Lock()
-	if ch := s.challenges[accountID]; ch != nil && !ch.retired && now.Before(ch.expiresAt) {
-		s.challengeMu.Unlock()
-		return true
-	}
-	if ch := s.storeChallenges[accountID]; ch != nil && now.Before(ch.expires) {
-		s.challengeMu.Unlock()
-		return true
-	}
-	for _, ch := range s.addChallenges {
-		if ch != nil && !ch.retired && ch.target.ID == accountID && now.Before(ch.expiresAt) {
-			s.challengeMu.Unlock()
-			return true
-		}
-	}
-	s.challengeMu.Unlock()
-	if repo, ok := s.repo.(challengeRepository); ok {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		rows, err := repo.ListAuthChallenges(ctx, "pending", accountID, "", 10)
-		if err == nil {
-			for _, row := range rows {
-				if !now.Before(row.ExpiresAt) || row.Channel != "device" && row.Channel != applenative.MethodTrustedDevice {
-					continue
-				}
-				switch row.Purpose {
-				case "native_login", "device_onboard", "store_login", "family_member_add", "account_web", "icloud_web":
-					var summary challengeSummary
-					if json.Unmarshal([]byte(row.SummaryJSON), &summary) == nil && summary.SystemInitiated {
-						return true
-					}
-				}
-			}
-		}
-	}
-	return false
 }
 
 // Serialize publication per worker. A burst retains at most one event queue.
@@ -764,7 +777,7 @@ func (s *Service) pushAPSEvent(w *apsWorker, notice applenative.APSNotice) {
 		}
 	}
 	if notice.Command == 100 {
-		id, duplicate := s.claimLocalSignInApproval(w.account.ID, notice.Transaction)
+		id, duplicate := s.claimLocalSignInApprovalForNotice(w.account.ID, notice)
 		if duplicate {
 			return
 		}
@@ -809,10 +822,11 @@ func (s *Service) apsApprovalWithMode(accountID, adminID int64, handle string, a
 }
 
 func (s *Service) withAPSRespondOperation(ctx context.Context, accountID int64, operation func(context.Context) error) error {
-	if err := s.enterLifecycle(ctx); err != nil {
+	ctx, releaseLifecycle, err := s.enterLifecycleContext(ctx)
+	if err != nil {
 		return err
 	}
-	defer s.lifecycle.RUnlock()
+	defer releaseLifecycle()
 	s.challengeMu.Lock()
 	closed := s.closed
 	s.challengeMu.Unlock()
@@ -908,8 +922,7 @@ func (s *Service) respondAPSWithChallenge(ctx context.Context, accountID, adminI
 		if notice.ADSID != conn.secrets.ADSID || !apsResponseAccountMatches(worker.account, conn.account, challenge) {
 			return ErrAPSEventUnavailable
 		}
-		heartbeat := conn.secrets.GSTokens[applenative.TokenHeartbeat]
-		if heartbeat == "" {
+		if !hasRefreshableHeartbeat(conn.secrets) {
 			return ErrAPSHeartbeat
 		}
 		if err := s.withFamilySourceLocks(ctx, accountID, 0, func() error {
@@ -944,12 +957,25 @@ func (s *Service) respondAPSWithChallenge(ctx context.Context, accountID, adminI
 			return err
 		}
 		defer s.finishApprovalProcessing(worker, handle)
-		client := applenative.NewGSAClient(s.familyHTTPTransport(conn.transport), s.cfg.NativeTimeout, s.familyConnectionHeaderSource(conn))
+		client := s.deviceGSAClient(conn)
 		defer client.Close()
 		if err := s.approvalWorkerFence(ctx, worker); err != nil {
 			return err
 		}
-		err = client.RespondToSignIn(ctx, notice.ADSID, heartbeat, notice.Transaction, action == "approve")
+		beforeRetry := func() error {
+			return s.withFamilySourceLocks(ctx, accountID, 0, func() error {
+				if err := s.checkFamilyConnection(ctx, conn); err != nil {
+					return err
+				}
+				return s.approvalWorkerFence(ctx, worker)
+			})
+		}
+		shouldRefresh := func(err error) bool {
+			return errors.Is(err, applenative.ErrNativeSessionExpired) || errors.Is(err, applenative.ErrDeviceIdentityRequired)
+		}
+		err = s.withHeartbeatTokenUnlocked(ctx, conn, client, beforeRetry, shouldRefresh, func(token string) error {
+			return client.RespondToSignIn(ctx, notice.ADSID, token, notice.Transaction, action == "approve")
+		})
 		operationErr := err
 		if operationErr == nil {
 			s.apsMu.Lock()
@@ -1045,7 +1071,7 @@ func (s *Service) autoApproveLocalSignInAPSWithSource(w *apsWorker, handle, sour
 		s.recordInternalDeviceAudit(ctx, w.account.ID, 0, "apple_aps_respond", "failed", "source="+source+" reason=native_session_decrypt_failed")
 		return false
 	}
-	hasHeartbeat := secrets.GSTokens[applenative.TokenHeartbeat] != ""
+	hasHeartbeat := hasRefreshableHeartbeat(secrets)
 	if secrets.GSAAppSession != nil {
 		secrets.GSAAppSession.Clear()
 	}

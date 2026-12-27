@@ -75,6 +75,15 @@ func (s *Server) adminAccountDeviceDoctor(c *gin.Context) {
 	writeAdminAPIData(c, http.StatusOK, result)
 }
 
+func doctorOptionalIdle(key, status, receiveMode string) bool {
+	switch status {
+	case "not_configured", "idle", "standby", "unknown", "":
+		return key == "family" || key == "store" || key == "icloud_plus" ||
+			(key == "mail_receiver" && domain.NormalizeReceiveMode(receiveMode) == domain.ReceiveModeNone)
+	}
+	return false
+}
+
 func (s *Server) accountDeviceDoctor(ctx context.Context, id int64, autoHeal bool) (gin.H, error) {
 	if s.familyService == nil {
 		return nil, errors.New("device service unavailable")
@@ -263,9 +272,7 @@ func (s *Server) accountDeviceDoctor(ctx context.Context, id int64, autoHeal boo
 		if !exists {
 			continue
 		}
-		optionalIdle := (key == "store" || key == "icloud_plus" || (key == "mail_receiver" && domain.NormalizeReceiveMode(readiness.ReceiveMode) == domain.ReceiveModeNone)) &&
-			(capItem.Status == "not_configured" || capItem.Status == "unknown" || capItem.Status == "")
-		if optionalIdle {
+		if doctorOptionalIdle(key, capItem.Status, readiness.ReceiveMode) {
 			continue
 		}
 		totalEvaluated++
@@ -455,7 +462,8 @@ func (s *Server) adminTriggerAccountGoal(c *gin.Context) {
 
 	switch goal {
 	case "prepare_hme", "prepare_family":
-		if !s.adminAPIRequireAccountPermission(c, id, adminPermissionWriteHMEFamily) {
+		if !s.adminAPIRequireAccountPermission(c, id, adminPermissionWriteHMEFamily) ||
+			!s.adminAPIRequireAccountPermission(c, id, adminPermissionManageAccount) {
 			return
 		}
 	case "restore_mail":

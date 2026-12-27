@@ -2,7 +2,7 @@
   <section class="page-stack virtual-list-page family-overview-page" aria-labelledby="family-overview-title">
     <SectionHeader id="family-overview-title" :title="t('accountsSec.familyOverview.title', {}, '家庭共享')" :description="t('accountsSec.familyOverview.desc', {}, '查看全部账号的原生设备连接态、家庭角色与共享存储构成。')">
       <template #actions>
-        <el-button :icon="Refresh" :loading="loading" :aria-label="t('accountsSec.familyOverview.refreshAria', {}, '重新读取本地汇总')" @click="loadOverview({ refreshPools: true })">{{ t("accountsSec.familyOverview.refreshBtn", {}, "刷新汇总") }}</el-button>
+        <el-button :icon="Refresh" :loading="loading" :aria-label="t('accountsSec.familyOverview.refreshAria', {}, '重新读取本地汇总')" @click="loadOverview({ refreshPools: true, forceRefresh: true })">{{ t("accountsSec.familyOverview.refreshBtn", {}, "刷新汇总") }}</el-button>
         <el-button @click="router.push({ name: 'accounts' })">{{ t("accountsSec.familyOverview.accountsBtn", {}, "账号管理") }}</el-button>
       </template>
     </SectionHeader>
@@ -65,7 +65,7 @@
         <span class="list-sort-bar__label">{{ t("accountsSec.common.sort", {}, "排序") }}</span>
         <SortableColumnHeader v-for="col in localizedSortOptions" :key="col.key" :label="col.label" :sort-key="col.key" :active-sort="sortBy" :active-order="sortOrder" pill @sort-change="handleSortChange" />
       </div>
-      <FamilyTreeModeBar v-model="viewMode" :collapsible-count="collapsibleGroupKeys.length" :all-collapsed="allTreeCollapsed" @update:model-value="handleViewModeChange" @toggle-all="toggleAllTreeGroups" />
+      <FamilyTreeModeBar :model-value="viewMode" :collapsible-count="collapsibleGroupKeys.length" :all-collapsed="allTreeCollapsed" @update:model-value="handleViewModeChange" @toggle-all="toggleAllTreeGroups" />
     </div>
 
     <div v-if="(loading || !hasLoadedOnce) && items.length === 0 && !loadError" class="data-panel loading-panel lg-crystal-panel lg-conic-rim">
@@ -73,7 +73,7 @@
     </div>
     <div v-else-if="loadError && items.length === 0" class="load-failed">
       <RequestAlert :error="loadError" />
-      <el-button :icon="Refresh" @click="loadOverview()">{{ t("accountsSec.common.reload", {}, "重新加载") }}</el-button>
+      <el-button :icon="Refresh" @click="loadOverview({ forceRefresh: true })">{{ t("accountsSec.common.reload", {}, "重新加载") }}</el-button>
     </div>
     <EmptyState
       v-else-if="items.length === 0"
@@ -179,8 +179,8 @@
 
             <template v-else-if="column.key === 'actions'">
               <div class="family-row-actions list-row-actions">
-                <el-button v-if="canJoinSharedStorageRow(row)" link type="success" :loading="Boolean(mutatingRows[row.accountId])" :disabled="isRowBusy(row.accountId)" @click="joinSharedStorageForRow(row)">{{ t("accountsSec.familyOverview.switchSharedBtn", {}, "切换共享订阅") }}</el-button>
-                <el-button v-else-if="canEnableStorageSharingRow(row)" link type="success" :loading="Boolean(mutatingRows[row.accountId])" :disabled="isRowBusy(row.accountId)" @click="enableStorageSharingForRow(row)">{{ t("accountsSec.familyOverview.enableShareBtn", {}, "开启共享") }}</el-button>
+                <el-button v-if="canJoinSharedStorageRow(row) && canManageFamilyStorageRow(row)" link type="success" :loading="Boolean(mutatingRows[row.accountId])" :disabled="isRowBusy(row.accountId)" @click="joinSharedStorageForRow(row)">{{ t("accountsSec.familyOverview.switchSharedBtn", {}, "切换共享订阅") }}</el-button>
+                <el-button v-else-if="canEnableStorageSharingRow(row) && canManageFamilyStorageRow(row)" link type="success" :loading="Boolean(mutatingRows[row.accountId])" :disabled="isRowBusy(row.accountId)" @click="enableStorageSharingForRow(row)">{{ t("accountsSec.familyOverview.enableShareBtn", {}, "开启共享") }}</el-button>
                 <el-button link type="primary" :loading="Boolean(refreshingRows[row.accountId])" :disabled="!canRefreshRow(row) || isRowBusy(row.accountId)" @click="refreshSingleAccount(row)">{{ t("common.refresh", {}, "刷新") }}</el-button>
                 <el-button link type="primary" :icon="Setting" @click="openAccountDetail(row.accountId)">{{ t("accountsSec.familyOverview.detailBtn", {}, "账号详情") }}</el-button>
               </div>
@@ -249,8 +249,8 @@
             </div>
           </dl>
           <footer class="mobile-record__actions">
-            <el-button v-if="canJoinSharedStorageRow(item)" type="success" plain :loading="Boolean(mutatingRows[item.accountId])" :disabled="isRowBusy(item.accountId)" @click="joinSharedStorageForRow(item)">{{ t("accountsSec.familyOverview.switchSharedBtn", {}, "切换共享订阅") }}</el-button>
-            <el-button v-else-if="canEnableStorageSharingRow(item)" type="success" plain :loading="Boolean(mutatingRows[item.accountId])" :disabled="isRowBusy(item.accountId)" @click="enableStorageSharingForRow(item)">{{ t("accountsSec.familyOverview.enableShareBtn", {}, "开启共享") }}</el-button>
+            <el-button v-if="canJoinSharedStorageRow(item) && canManageFamilyStorageRow(item)" type="success" plain :loading="Boolean(mutatingRows[item.accountId])" :disabled="isRowBusy(item.accountId)" @click="joinSharedStorageForRow(item)">{{ t("accountsSec.familyOverview.switchSharedBtn", {}, "切换共享订阅") }}</el-button>
+            <el-button v-else-if="canEnableStorageSharingRow(item) && canManageFamilyStorageRow(item)" type="success" plain :loading="Boolean(mutatingRows[item.accountId])" :disabled="isRowBusy(item.accountId)" @click="enableStorageSharingForRow(item)">{{ t("accountsSec.familyOverview.enableShareBtn", {}, "开启共享") }}</el-button>
             <el-button plain :icon="Refresh" :loading="Boolean(refreshingRows[item.accountId])" :disabled="!canRefreshRow(item) || isRowBusy(item.accountId)" @click="refreshSingleAccount(item)">{{ t("accountsSec.familyOverview.refreshStatusBtn", {}, "刷新状态") }}</el-button>
             <el-button :icon="Setting" @click="openAccountDetail(item.accountId)">{{ t("accountsSec.familyOverview.detailBtn", {}, "账号详情") }}</el-button>
           </footer>
@@ -264,7 +264,7 @@
 
 <script setup>
 import { Refresh, Search, Setting } from "@element-plus/icons-vue";
-import { ElMessage } from "element-plus";
+import { ElMessage, ElMessageBox } from "element-plus";
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref } from "vue";
 import { useRouter } from "vue-router";
 import {
@@ -273,7 +273,7 @@ import {
   listFamilyOverview,
   refreshAccountFamilyStatus,
 } from "../api/admin.js";
-import { apiRequest } from "../api/client.js";
+import { apiRequest, invalidateApiCache } from "../api/client.js";
 import { firstDefined, listQuery, normalizeListPage } from "../api/helpers.js";
 import { normalizeFamilyOverviewItem } from "../api/admin/nativeFamilyNormalizers.js";
 import { normalizeFamilyOverviewSummary } from "../api/admin/shared.js";
@@ -487,7 +487,7 @@ function resolveOverviewPageSize(value) {
   const normalized = normalizePageSize(value, DEFAULT_PAGE_SIZE);
   return normalized > 0 ? Math.min(normalized, MAX_PAGE_SIZE) : DEFAULT_PAGE_SIZE;
 }
-async function loadOverview({ silent = false, refreshPools = false } = {}) {
+async function loadOverview({ silent = false, refreshPools = false, forceRefresh = false } = {}) {
   if (!viewActive) return;
   const page = Math.max(1, Number(currentPage.value) || 1);
   const selectedPageSize = resolveOverviewPageSize(pageSize.value);
@@ -501,12 +501,16 @@ async function loadOverview({ silent = false, refreshPools = false } = {}) {
   listAbortController?.abort();
   const abortController = new AbortController();
   listAbortController = abortController;
+  if (forceRefresh) {
+    invalidateApiCache({ path: "/family/overview", reason: "family-overview-manual-refresh" });
+  }
   if (!silent) {
     loading.value = true; loadError.value = null;
   }
   try {
     const clientFiltered = treeMode || isClientSideFamilyFilter(role);
-    const result = clientFiltered
+    const fetchFullCollection = clientFiltered || refreshPools;
+    const result = fetchFullCollection
       ? await collectFilteredFamilyOverview(fetchFamilyOverview, { query, role, sortQuery, signal: abortController.signal, includeDisabled: includeDisabled.value })
       : await fetchFamilyOverview({
           query,
@@ -521,7 +525,7 @@ async function loadOverview({ silent = false, refreshPools = false } = {}) {
     const rawItems = typeof reconcileFamilyOverviewItems === "function"
       ? reconcileFamilyOverviewItems(Array.isArray(result?.items) ? result.items : [])
       : (Array.isArray(result?.items) ? result.items : []);
-    const resolvedTotal = clientFiltered
+    const resolvedTotal = fetchFullCollection
       ? rawItems.length
       : Math.max(rawItems.length, Number(result?.total) || 0);
     if (result?.summary) { summary.value = result.summary; }
@@ -539,18 +543,12 @@ async function loadOverview({ silent = false, refreshPools = false } = {}) {
         return;
       }
       const pageStart = (page - 1) * selectedPageSize;
-      items.value = clientFiltered ? rawItems.slice(pageStart, pageStart + selectedPageSize) : rawItems;
+      items.value = fetchFullCollection ? rawItems.slice(pageStart, pageStart + selectedPageSize) : rawItems;
       total.value = resolvedTotal;
     }
     const filterKey = `${query}\u0000${role}`;
-    if (clientFiltered || resolvedTotal <= rawItems.length) {
+    if (fetchFullCollection || resolvedTotal <= rawItems.length) {
       poolSummaryState.value = result?.truncated ? { key: filterKey, pools: null, unavailable: true, capped: clientFiltered } : { key: filterKey, pools: summarizeDeduplicatedFamilyPools(rawItems), unavailable: false, capped: false };
-    } else if (refreshPools) {
-      const fullSet = await collectFilteredFamilyOverview(fetchFamilyOverview, { query, role, sortQuery, signal: abortController.signal, includeDisabled: includeDisabled.value }).catch(() => null);
-      if (!viewActive || !loadGate.isCurrent(ticket, buildRequestKey())) return;
-      poolSummaryState.value = fullSet?.items && !fullSet.truncated
-        ? { key: filterKey, pools: summarizeDeduplicatedFamilyPools(fullSet.items), unavailable: false, capped: false }
-        : { key: filterKey, pools: null, unavailable: true, capped: false };
     } else if (poolSummaryState.value.key !== filterKey || poolSummaryState.value.capped) {
       poolSummaryState.value = { key: filterKey, pools: null, unavailable: false, capped: false };
     }
@@ -575,6 +573,7 @@ async function loadOverview({ silent = false, refreshPools = false } = {}) {
   }
 }
 function handleViewModeChange(next) {
+  if (next === viewMode.value) return;
   viewMode.value = next;
   currentPage.value = 1;
   items.value = [];
@@ -709,9 +708,11 @@ async function refreshSingleAccount(row) {
   if (!accountId || !canRefreshRow(row) || isRowBusy(accountId)) return;
   refreshingRows[accountId] = true;
   actionError.value = null;
+  let succeeded = false;
   try {
     const result = await refreshAccountFamilyStatus(accountId, auth.state.csrfToken);
     if (!viewActive) return;
+    succeeded = true;
     applyFamilySnapshot(accountId, result);
     emitApprovalChanged({ source: "family-overview-refresh", accountId });
     ElMessage.success(tt("已刷新 {email} 的家庭共享状态", "Refreshed Family Sharing for {email}", { email: row.email }));
@@ -719,17 +720,44 @@ async function refreshSingleAccount(row) {
     if (viewActive) { actionError.value = error; }
   } finally {
     delete refreshingRows[accountId];
-    if (viewActive) void loadOverview({ silent: true });
+    if (viewActive && succeeded) void loadOverview({ silent: true });
   }
+}
+function canManageFamilyStorageRow(row) {
+  const accountId = row?.accountId;
+  if (!accountId) return false;
+  return Boolean(
+    auth.canAccount(accountId, "write_hme_family") ||
+      auth.canAccount(accountId, "manage_account"),
+  );
 }
 async function joinSharedStorageForRow(row) {
   const accountId = row?.accountId;
-  if (!accountId || !canJoinSharedStorageRow(row) || isRowBusy(accountId)) return;
+  if (!accountId || !canJoinSharedStorageRow(row) || !canManageFamilyStorageRow(row) || isRowBusy(accountId)) return;
+  try {
+    await ElMessageBox.confirm(
+      tt(
+        `确认将 ${row.email || `#${accountId}`} 切换为使用家庭共享 iCloud+ 存储空间吗？该操作会变更 Apple 账户的存储订阅来源。`,
+        `Switch ${row.email || `#${accountId}`} to shared Family iCloud+ storage? This changes the Apple account storage source.`,
+      ),
+      tt("确认切换共享订阅", "Confirm Switch to Shared Storage"),
+      {
+        type: "warning",
+        confirmButtonText: tt("确认切换", "Switch"),
+        cancelButtonText: tt("取消", "Cancel"),
+      },
+    );
+  } catch {
+    return;
+  }
+  if (!viewActive || !canManageFamilyStorageRow(row) || isRowBusy(accountId)) return;
   mutatingRows[accountId] = true;
   actionError.value = null;
+  let succeeded = false;
   try {
     const result = await joinAccountFamilyStorage(accountId, auth.state.csrfToken);
     if (!viewActive) return;
+    succeeded = true;
     applyFamilySnapshot(accountId, result);
     emitApprovalChanged({ source: "family-overview-join-shared", accountId });
     ElMessage.success(tt("{email} 已切换使用家庭共享订阅", "{email} switched to shared family storage", { email: row.email }));
@@ -737,17 +765,36 @@ async function joinSharedStorageForRow(row) {
     if (viewActive) { actionError.value = error; }
   } finally {
     delete mutatingRows[accountId];
-    if (viewActive) void loadOverview({ silent: true });
+    if (viewActive && succeeded) void loadOverview({ silent: true });
   }
 }
 async function enableStorageSharingForRow(row) {
   const accountId = row?.accountId;
-  if (!accountId || !canEnableStorageSharingRow(row) || isRowBusy(accountId)) return;
+  if (!accountId || !canEnableStorageSharingRow(row) || !canManageFamilyStorageRow(row) || isRowBusy(accountId)) return;
+  try {
+    await ElMessageBox.confirm(
+      tt(
+        `确认为组织者 ${row.email || `#${accountId}`} 开启家庭 iCloud+ 存储共享吗？开启后家庭成员将共享该主号的 iCloud+ 存储配额。`,
+        `Enable family iCloud+ storage sharing for organizer ${row.email || `#${accountId}`}? Family members will share this account's iCloud+ storage quota.`,
+      ),
+      tt("确认开启存储共享", "Confirm Enable Storage Sharing"),
+      {
+        type: "warning",
+        confirmButtonText: tt("确认开启", "Enable"),
+        cancelButtonText: tt("取消", "Cancel"),
+      },
+    );
+  } catch {
+    return;
+  }
+  if (!viewActive || !canManageFamilyStorageRow(row) || isRowBusy(accountId)) return;
   mutatingRows[accountId] = true;
   actionError.value = null;
+  let succeeded = false;
   try {
     const result = await enableAccountFamilyStorageSharing(accountId, auth.state.csrfToken);
     if (!viewActive) return;
+    succeeded = true;
     applyFamilySnapshot(accountId, result);
     emitApprovalChanged({ source: "family-overview-enable-share", accountId });
     ElMessage.success(tt("{email} 已开启家庭 iCloud+ 存储共享", "{email} enabled family iCloud+ storage sharing", { email: row.email }));
@@ -755,7 +802,7 @@ async function enableStorageSharingForRow(row) {
     if (viewActive) actionError.value = error;
   } finally {
     delete mutatingRows[accountId];
-    if (viewActive) void loadOverview({ silent: true });
+    if (viewActive && succeeded) void loadOverview({ silent: true });
   }
 }
 function openAccountDetail(accountId) { router.push({ name: "account-detail", params: { id: accountId } }); }

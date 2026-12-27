@@ -2,12 +2,12 @@ package applefamily
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"log/slog"
 	"maps"
+	"net/http"
 	"sort"
 	"strconv"
 	"strings"
@@ -15,8 +15,10 @@ import (
 
 	"github.com/google/uuid"
 
+	"icloud-api/internal/apple"
 	"icloud-api/internal/applenative"
 	"icloud-api/internal/domain"
+	"icloud-api/internal/hmesync"
 	"icloud-api/internal/store"
 )
 
@@ -100,13 +102,22 @@ func isNativeRecoveryStopLossError(err error) bool {
 	if err == nil {
 		return false
 	}
+	if matchesAccountRiskStateError(err) || apple.IsRateLimited(err) {
+		return true
+	}
 	for _, sentinel := range []error{
 		applenative.ErrInvalidCredentials,
+		apple.ErrAuthentication,
+		hmesync.ErrCredentialsInvalid,
 		applenative.ErrAccountLocked,
+		apple.ErrAccountLocked,
 		applenative.ErrSignInRestricted,
+		apple.ErrSignInRestricted,
 		applenative.ErrAccountRepairRequired,
 		applenative.ErrRiskBlocked,
 		applenative.ErrRateLimited,
+		apple.ErrRateLimited,
+		hmesync.ErrRateLimited,
 		applenative.ErrVerificationCode,
 		applenative.ErrStoreTwoFactor,
 		ErrLocalCodeUnavailable,
@@ -121,10 +132,20 @@ func isNativeRecoveryStopLossError(err error) bool {
 }
 
 func nativeRecoveryBackoff(err error) (time.Duration, bool) {
-	if errors.Is(err, applenative.ErrAccountLocked) || errors.Is(err, applenative.ErrInvalidCredentials) || errors.Is(err, applenative.ErrRiskBlocked) {
+	if errors.Is(err, applenative.ErrAccountLocked) ||
+		errors.Is(err, apple.ErrAccountLocked) ||
+		errors.Is(err, applenative.ErrInvalidCredentials) ||
+		errors.Is(err, apple.ErrAuthentication) ||
+		errors.Is(err, hmesync.ErrCredentialsInvalid) ||
+		errors.Is(err, applenative.ErrRiskBlocked) ||
+		applenative.AccountRiskEvidence(err) == applenative.ErrRiskBlocked ||
+		errors.Is(err, ErrLocalCodeUnavailable) {
 		return 12 * time.Hour, true
 	}
-	if errors.Is(err, applenative.ErrRateLimited) {
+	if errors.Is(err, applenative.ErrRateLimited) ||
+		errors.Is(err, apple.ErrRateLimited) ||
+		errors.Is(err, hmesync.ErrRateLimited) ||
+		apple.IsRateLimited(err) {
 		delay := 30 * time.Minute
 		var retry *applenative.RetryError
 		if errors.As(err, &retry) && retry.After > delay {
@@ -132,7 +153,9 @@ func nativeRecoveryBackoff(err error) (time.Duration, bool) {
 		}
 		return delay, false
 	}
-	if errors.Is(err, applenative.ErrSignInRestricted) || errors.Is(err, applenative.ErrAccountRepairRequired) {
+	if errors.Is(err, applenative.ErrSignInRestricted) ||
+		errors.Is(err, apple.ErrSignInRestricted) ||
+		errors.Is(err, applenative.ErrAccountRepairRequired) {
 		return 2 * time.Hour, true
 	}
 	return time.Minute, false
@@ -207,6 +230,10 @@ func nativeSessionHasRequiredTokens(secrets domain.NativeSessionSecrets) bool {
 
 // A missing Family app token can use the saved GSA master without password login.
 func (s *Service) refreshNativeFamilyServiceToken(ctx context.Context, accountID int64) (bool, error) {
+	return s.refreshNativeFamilyServiceTokenWithForce(ctx, accountID, false)
+}
+
+func (s *Service) refreshNativeFamilyServiceTokenWithForce(ctx context.Context, accountID int64, force bool) (bool, error) {
 	repo, ok := s.repo.(interface {
 		GetActiveDeviceGeneration(context.Context, int64) (store.DeviceGeneration, error)
 		CompareAndSwapNativeLoginSessionForDevice(context.Context, string, bool, int64, string, int, domain.NativeSession, int64) error
@@ -228,7 +255,7 @@ func (s *Service) refreshNativeFamilyServiceToken(ctx context.Context, accountID
 			if err != nil {
 				return err
 			}
-			if nativeSessionHasRequiredTokens(source.secrets) {
+			if !force && nativeSessionHasRequiredTokens(source.secrets) {
 				return nil
 			}
 			sourceFP = nativeCredentialFingerprint(source.secrets)
@@ -278,7 +305,7 @@ func (s *Service) refreshNativeFamilyServiceToken(ctx context.Context, accountID
 			return err
 		}
 		defer clearNativeCapabilitySession(source)
-		if !handled || nativeSessionHasRequiredTokens(source.secrets) {
+		if !handled || (!force && nativeSessionHasRequiredTokens(source.secrets)) {
 			return nil
 		}
 		recordFailure := true
@@ -303,7 +330,7 @@ func (s *Service) refreshNativeFamilyServiceToken(ctx context.Context, accountID
 			}
 			s.nativeRecovery[accountID] = nativeRecoveryAttempt{ciphertext: source.session.SessionCiphertext, fingerprint: sourceFP, credentialRevision: revision, next: s.now().Add(backoff), err: resultErr}
 		}()
-		finish, err := s.guardEgress(ctx, source.account)
+		ctx, finish, err := s.guardEgress(ctx, source.account)
 		if err != nil {
 			return err
 		}
@@ -386,7 +413,6 @@ func (s *Service) WithNativeSessionRecovery(ctx context.Context, accountID int64
 	if !errors.Is(err, applenative.ErrNativeSessionExpired) || isNativeRecoveryStopLossError(err) {
 		return err
 	}
-	s.invalidateAnisetteHeadersCacheForAccount(ctx, accountID)
 	if err := s.recoverNativeSession(ctx, accountID, before.SessionCiphertext); err != nil {
 		if errors.Is(err, ErrAuthRequired) && errors.Is(err, ErrLocalCodeUnavailable) {
 			return err
@@ -396,7 +422,28 @@ func (s *Service) WithNativeSessionRecovery(ctx context.Context, accountID int64
 	return operation()
 }
 
-const nativeKeepaliveVerifyInterval = 24 * time.Hour
+const (
+	nativeKeepaliveVerifyInterval = 24 * time.Hour
+	nativeRenewalLeadWindow       = 30 * time.Minute
+)
+
+func (s *Service) nativeTokensNearExpiry(account domain.Account, row domain.NativeSession, lead time.Duration) (mmeOrCloudKitNear bool, familyNear bool) {
+	if s == nil || s.cipher == nil || row.SessionCiphertext == "" || lead <= 0 {
+		return false, false
+	}
+	secrets, err := s.cipher.DecryptNativeSession(account.ID, row.SessionCiphertext, accountAppleLoginID(account))
+	if err != nil {
+		return false, false
+	}
+	defer clear(secrets.GSTokens)
+	if secrets.GSAAppSession != nil {
+		defer secrets.GSAAppSession.Clear()
+	}
+	now := s.now()
+	mmeOrCloudKitNear = nativeRenewalDelay(now, lead, secrets.MMEAuthToken, secrets.CloudKitToken) == 0
+	familyNear = nativeRenewalDelay(now, lead, secrets.GSTokens[applenative.TokenFamily]) == 0
+	return mmeOrCloudKitNear, familyNear
+}
 
 // MaintainNativeSession renews early while retaining the device identity.
 func (s *Service) MaintainNativeSession(ctx context.Context, accountID int64) error {
@@ -417,6 +464,36 @@ func (s *Service) MaintainNativeSession(ctx context.Context, accountID int64) er
 	if row.Status == "authenticated" {
 		if err := s.EnsureNativeSession(ctx, accountID); err != nil {
 			return err
+		}
+		if latest, latestErr := s.repo.GetNativeSession(ctx, accountID); latestErr == nil && latest.Status == "authenticated" {
+			row = latest
+		}
+		mmeOrCloudKitNear, familyNear := s.nativeTokensNearExpiry(account, row, nativeRenewalLeadWindow)
+		if familyNear && !mmeOrCloudKitNear {
+			handled, refreshErr := s.refreshNativeFamilyServiceTokenWithForce(ctx, accountID, true)
+			if refreshErr != nil {
+				return refreshErr
+			}
+			if handled {
+				s.refreshNativeCapabilityReadiness(ctx, accountID)
+				return nil
+			}
+		}
+		if mmeOrCloudKitNear || familyNear {
+			if repo, ok := s.repo.(nativeRecoveryRepository); ok {
+				config, cfgErr := repo.GetAccountAutoLoginConfig(ctx, accountID)
+				if cfgErr != nil && !readinessMissing(cfgErr) {
+					return cfgErr
+				}
+				if cfgErr == nil && config.Enabled && config.Revision >= 1 && config.CredentialsCiphertext != "" {
+					if err := s.recoverNativeSessionWithOptions(ctx, accountID, row.SessionCiphertext, mmeOrCloudKitNear); err != nil {
+						return err
+					}
+					s.refreshNativeCapabilityReadiness(ctx, accountID)
+					return nil
+				}
+			}
+			return s.verifyNativeSessionKeepalive(ctx, accountID)
 		}
 		if s.needsNativeKeepaliveVerify(ctx, accountID) {
 			return s.verifyNativeSessionKeepalive(ctx, accountID)
@@ -464,7 +541,7 @@ func (s *Service) needsNativeKeepaliveVerify(ctx context.Context, accountID int6
 
 func (s *Service) verifyNativeSessionKeepalive(ctx context.Context, accountID int64) (upstreamErr error) {
 	ctx = withEgressObservation(ctx)
-	finish, err := s.guardAccountEgress(ctx, accountID)
+	ctx, finish, err := s.guardAccountEgress(ctx, accountID)
 	if err != nil {
 		return err
 	}
@@ -484,7 +561,6 @@ func (s *Service) verifyNativeSessionKeepalive(ctx context.Context, accountID in
 	if errors.Is(err, applenative.ErrNativeSessionExpired) {
 		expectedCiphertext := conn.session.SessionCiphertext
 		conn.close()
-		s.invalidateAnisetteHeadersCacheForAccount(ctx, accountID)
 		if recErr := s.recoverNativeSession(ctx, accountID, expectedCiphertext); recErr != nil {
 			upstreamErr = recErr
 			return recErr
@@ -513,6 +589,7 @@ func (s *Service) verifyNativeSessionKeepalive(ctx context.Context, accountID in
 }
 
 func (s *Service) refreshNativeCapabilityReadiness(ctx context.Context, accountID int64) {
+	s.notifyRuntimePlanChanged(accountID)
 	readyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if _, err := s.GetAccountReadiness(readyCtx, accountID); err == nil {
@@ -540,6 +617,10 @@ func (s *Service) refreshNativeCapabilityReadiness(ctx context.Context, accountI
 }
 
 func (s *Service) recoverNativeSession(ctx context.Context, accountID int64, expected string) error {
+	return s.recoverNativeSessionWithOptions(ctx, accountID, expected, false)
+}
+
+func (s *Service) recoverNativeSessionWithOptions(ctx context.Context, accountID int64, expected string, skipSubtokenShortcut bool) error {
 	// The code permit is always acquired before taking the account lock.
 	return s.WithCodePermit(ctx, accountID, func(ctx context.Context) (resultErr error) {
 		ctx, cancel := context.WithTimeout(withEgressObservation(ctx), 2*time.Minute)
@@ -560,6 +641,9 @@ func (s *Service) recoverNativeSession(ctx context.Context, accountID int64, exp
 			}
 			acc, accErr := s.repo.GetAccount(ctx, accountID)
 			if accErr != nil {
+				if skipSubtokenShortcut {
+					return accErr
+				}
 				return nil
 			}
 			preloadedAccount = &acc
@@ -568,6 +652,14 @@ func (s *Service) recoverNativeSession(ctx context.Context, accountID int64, exp
 			// Only skip recovery when core auth tokens actually changed; a pure
 			// ServiceDataURLs update changes ciphertext without refreshing credentials.
 			if expFP == "" || curFP == "" || expFP != curFP {
+				if skipSubtokenShortcut {
+					if curFP == "" {
+						return store.ErrNativeAccountChanged
+					}
+					if mmeStillNear, _ := s.nativeTokensNearExpiry(acc, current, nativeRenewalLeadWindow); mmeStillNear {
+						return store.ErrNativeAccountChanged
+					}
+				}
 				return nil
 			}
 			expected = current.SessionCiphertext
@@ -685,8 +777,7 @@ func (s *Service) recoverNativeSession(ctx context.Context, accountID int64, exp
 		if !s.isPooledFamilyTransport(transport) {
 			defer transport.CloseIdleConnections()
 		}
-		s.invalidateAnisetteHeadersCacheForAccount(ctx, accountID)
-		finish, err := s.guardEgress(ctx, account)
+		ctx, finish, err := s.guardEgress(ctx, account)
 		if err != nil {
 			return err
 		}
@@ -716,39 +807,56 @@ func (s *Service) recoverNativeSession(ctx context.Context, accountID int64, exp
 		if err != nil {
 			return ErrAuthRequired
 		}
+		markExternalManualRequired := func() error {
+			row := current
+			row.Status = "expired"
+			row.LastErrorCode = "MANUAL_LOGIN_REQUIRED"
+			_ = s.withAccountLock(ctx, accountID, func() error {
+				return s.saveNativeSessionCAS(ctx, expected, row, proxyRevision(account))
+			})
+			s.markAccountSelfHealManualRequired(ctx, accountID, "external_device_manual_login_required")
+			return errors.Join(ErrAuthRequired, ErrLocalCodeUnavailable)
+		}
 		if !local.LocalCodeEligible && len(old.GSACookies) == 0 {
 			if old.GSAAppSession != nil {
 				old.GSAAppSession.Clear()
 			}
 			clear(old.GSTokens)
-			return ErrLocalCodeUnavailable
+			return markExternalManualRequired()
 		}
 		if err == nil {
 			client.RestoreCookies(old.GSACookies)
-			if refreshed, subErr := s.tryRefreshNativeSubtokensInPermit(ctx, account, current, expected, device, generation, config.Revision, &old, client, repo); subErr != nil {
-				if old.GSAAppSession != nil {
-					old.GSAAppSession.Clear()
+			if !skipSubtokenShortcut {
+				if refreshed, subErr := s.tryRefreshNativeSubtokensInPermit(ctx, account, current, expected, device, generation, config.Revision, &old, client, repo); subErr != nil {
+					if old.GSAAppSession != nil {
+						old.GSAAppSession.Clear()
+					}
+					clear(old.GSTokens)
+					return subErr
+				} else if refreshed {
+					if old.GSAAppSession != nil {
+						old.GSAAppSession.Clear()
+					}
+					clear(old.GSTokens)
+					return nil
 				}
-				clear(old.GSTokens)
-				return subErr
-			} else if refreshed {
-				if old.GSAAppSession != nil {
-					old.GSAAppSession.Clear()
-				}
-				clear(old.GSTokens)
-				return nil
 			}
 			if old.GSAAppSession != nil {
 				old.GSAAppSession.Clear()
 			}
 			clear(old.GSTokens)
+		}
+		// 外部设备（!LocalCodeEligible）严禁在后台恢复路径执行完整密码 SRP 登录，
+		// 避免每轮定时恢复向号主真实设备反复轰炸 2FA 弹窗；直接标记需人工重新登录。
+		if !local.LocalCodeEligible {
+			return markExternalManualRequired()
 		}
 		var endWindow func()
 		if local.LocalCodeEligible {
 			endWindow = s.BeginLocalSignInWindow(accountID, uuid.NewString())
 			defer endWindow()
 		}
-		if err := s.WaitSensitiveOpPace(ctx, accountID); err != nil {
+		if err := s.WaitSensitiveOpPaceForAccount(ctx, account); err != nil {
 			return err
 		}
 		state, err := client.Login(ctx, accountAppleLoginID(account), password)
@@ -833,7 +941,7 @@ func (s *Service) recoverNativeSession(ctx context.Context, accountID int64, exp
 			if err != nil {
 				return err
 			}
-			if err := s.WaitSensitiveOpPace(ctx, accountID); err != nil {
+			if err := s.WaitSensitiveOpPaceForAccount(ctx, account); err != nil {
 				return err
 			}
 			if err := client.VerifyCode(ctx, state, applenative.MethodTrustedDevice, 0, code); err != nil {
@@ -856,7 +964,7 @@ func (s *Service) recoverNativeSession(ctx context.Context, accountID int64, exp
 						}
 					}
 				}
-				if err := s.WaitSensitiveOpPace(ctx, accountID); err != nil {
+				if err := s.WaitSensitiveOpPaceForAccount(ctx, account); err != nil {
 					return err
 				}
 				fresh, reloginErr := client.LoginAfter2FA(ctx, accountAppleLoginID(account), password)
@@ -897,7 +1005,7 @@ func (s *Service) recoverNativeSession(ctx context.Context, accountID int64, exp
 		if err != nil {
 			return err
 		}
-		delegate, err := s.loginNativeDelegates(ctx, account, state, roundTripper, headers, client)
+		delegate, err := s.loginNativeDelegatesWithRecoveryTermsBridge(ctx, account, config.Region, password, state, roundTripper, headers, client)
 		if err != nil {
 			if code := applenative.DelegateDiagnosticCode(err); hasCheckpointed && code != "" {
 				if saveErr := checkpointRoot(code); saveErr != nil {
@@ -950,6 +1058,19 @@ func (s *Service) recoverNativeSession(ctx context.Context, accountID int64, exp
 		}
 		return casErr
 	})
+}
+
+func (s *Service) markAccountSelfHealManualRequired(ctx context.Context, accountID int64, reason string) {
+	if s == nil || s.repo == nil || accountID <= 0 {
+		return
+	}
+	if marker, ok := s.repo.(interface {
+		MarkAccountManualRequired(context.Context, int64, string, time.Time) error
+	}); ok {
+		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = marker.MarkAccountManualRequired(saveCtx, accountID, reason, s.now().UTC())
+	}
 }
 
 func (s *Service) resetSelfHealAfterNativeRecovery(ctx context.Context, accountID int64, receiveMode string) {
@@ -1214,24 +1335,7 @@ func (s *Service) bootstrapRecoveredNativeMailboxBestEffort(mailCtx context.Cont
 			purgeDisabledNativeMailAttributes(nextURLs)
 			stampNativeMailConfirmedAt(nextURLs, readbackTS)
 		} else if isAppleICloudMailboxAddress(claimedEmail) {
-			nextURLs["nativeICloudAlias"] = claimedEmail
-			nextURLs["mailPrimaryEmail"] = claimedEmail
-			nextURLs["mailAvailable"] = "true"
-			for _, staleKey := range []string{
-				domain.NativeIMAPDeniedDigestKey,
-				"nativeIMAPATokenUnavailable",
-			} {
-				delete(nextURLs, staleKey)
-			}
-			if nativeURLsActivatedAndTermsAccepted(nextURLs) {
-				for _, staleKey := range []string{
-					"nativeHMEUnavailable",
-					"nativeHMEUnavailableAt",
-					"nativeHMEUnavailableScope",
-				} {
-					delete(nextURLs, staleKey)
-				}
-			}
+			applyConfirmedNativeMailboxAttrs(nextURLs, claimedEmail)
 			stampNativeMailConfirmedAt(nextURLs, readbackTS)
 		}
 		return s.withAccountLock(mailCtx, accountID, func() error {
@@ -1266,38 +1370,12 @@ func (s *Service) bootstrapRecoveredNativeMailboxBestEffort(mailCtx context.Cont
 			if err := checkStrictSourceLocked(); err != nil {
 				return err
 			}
-			for _, k := range []string{
-				"nativeICloudAlias",
-				"mailPrimaryEmail",
-				"mailAvailable",
-				"nativeTermsUpdateNeeded",
-				"nativeAccountActivated",
-				nativeSetupConfirmedAtKey,
-				nativeMailConfirmedAtKey,
-			} {
-				if strings.TrimSpace(refreshedURLs[k]) == "" && strings.TrimSpace(conn.secrets.ServiceDataURLs[k]) != "" {
-					refreshedURLs[k] = conn.secrets.ServiceDataURLs[k]
-				}
-			}
+			carryForwardNativeMailURLs(refreshedURLs, conn.secrets.ServiceDataURLs)
 			conn.secrets.ServiceDataURLs = refreshedURLs
 			if err := s.persistNativeConnection(mailCtx, conn); err != nil {
 				return err
 			}
-			if accountSetter, ok := s.repo.(interface {
-				SetAccountMailTransportForAccount(context.Context, domain.Account, string, bool) error
-			}); ok {
-				return accountSetter.SetAccountMailTransportForAccount(mailCtx, expectedAccount, domain.ReceiveModeNative, true)
-			}
-			if setter, ok := s.repo.(interface {
-				SetAccountMailTransport(context.Context, int64, string) error
-			}); ok {
-				current, err := s.repo.GetAccount(mailCtx, accountID)
-				if err != nil || !sameNativeAccount(expectedAccount, current) || !needsNativeMailTransport(current) {
-					return err
-				}
-				return setter.SetAccountMailTransport(mailCtx, accountID, domain.ReceiveModeNative)
-			}
-			return nil
+			return s.promoteAccountNativeMailTransportLocked(mailCtx, expectedAccount)
 		})
 	}
 
@@ -1341,26 +1419,20 @@ func (s *Service) bootstrapRecoveredNativeMailboxBestEffort(mailCtx context.Cont
 		return
 	}
 
+	// 后台恢复路径仅做只读对账：严禁静默调用 AcceptTerms 或用随机候选地址 ActivateEmail 抢注不可逆 @icloud.com 邮箱。
 	if status.TermsUpdateNeeded || !status.AccountActivated {
 		if !checkStrictSource() {
 			return
 		}
-		if hasProgressRepo {
-			if curProg, progErr := progressRepo.GetMailSetupProgress(mailCtx, expectedAccount); progErr != nil || creationPending(curProg) {
-				return
-			}
+		if persistErr := persistStrictSetup("", false, false); persistErr != nil && !errors.Is(persistErr, store.ErrNativeAccountChanged) {
+			slog.WarnContext(mailCtx, "apple_native_recovery_first_mailbox_failed",
+				"account_id", accountID, "stage", "persist_terms_pending", "error_category", post2FAFailureSummary(persistErr))
 		}
-		if acceptErr := setupClient.AcceptTerms(mailCtx, ""); acceptErr != nil {
-			if !errors.Is(acceptErr, applenative.ErrNativeSetupBridgeRequired) {
-				slog.WarnContext(mailCtx, "apple_native_recovery_first_mailbox_failed",
-					"account_id", accountID, "stage", "accept_terms", "error_category", post2FAFailureSummary(acceptErr))
-			}
-			return
-		}
-		status, err = setupClient.Inspect(mailCtx)
-		if err != nil || status.TermsUpdateNeeded || !status.AccountActivated {
-			return
-		}
+		slog.InfoContext(mailCtx, "apple_native_recovery_mailbox_pending_confirmation",
+			"account_id", accountID,
+			"terms_update_needed", status.TermsUpdateNeeded,
+			"account_activated", status.AccountActivated)
+		return
 	}
 	termsClean := status.AccountActivated && !status.TermsUpdateNeeded
 	if status.HasICloudMailbox && isAppleICloudMailboxAddress(status.ICloudEmail) {
@@ -1374,125 +1446,10 @@ func (s *Service) bootstrapRecoveredNativeMailboxBestEffort(mailCtx context.Cont
 		}
 		return
 	}
-	if !hasProgressRepo || !termsClean {
-		return
-	}
-	if curProg, progErr := progressRepo.GetMailSetupProgress(mailCtx, expectedAccount); progErr != nil || (curProg.State != "" && curProg.State != "missing") {
-		return
-	}
-
-	if !checkStrictSource() {
-		return
-	}
-
-	suggestions, err := setupClient.EmailSuggestions(mailCtx)
-	if err != nil {
-		if !errors.Is(err, applenative.ErrNativeSetupBridgeRequired) {
-			slog.WarnContext(mailCtx, "apple_native_recovery_first_mailbox_failed",
-				"account_id", accountID, "stage", "suggestions", "error_category", post2FAFailureSummary(err))
-		}
-		return
-	}
-	type mailCandidate struct {
-		email     string
-		patternID string
-	}
-	candidates := make([]mailCandidate, 0, len(suggestions)+5)
-	seen := make(map[string]struct{}, len(suggestions)+5)
-	addCandidate := func(raw, patternID string) {
-		addr := strings.ToLower(strings.TrimSpace(raw))
-		if !isAppleICloudMailboxAddress(addr) {
-			return
-		}
-		if _, ok := seen[addr]; ok {
-			return
-		}
-		seen[addr] = struct{}{}
-		candidates = append(candidates, mailCandidate{email: addr, patternID: strings.TrimSpace(patternID)})
-	}
-	for _, sug := range suggestions {
-		addCandidate(sug.Email, sug.PatternID)
-	}
-	for _, cand := range fallbackICloudMailboxCandidates(accountAppleLoginID(conn.account), accountID) {
-		addCandidate(cand, "")
-	}
-	for _, cand := range candidates {
-		if curProg, progErr := progressRepo.GetMailSetupProgress(mailCtx, expectedAccount); progErr != nil || (curProg.State != "" && curProg.State != "missing") {
-			return
-		}
-		available, checkErr := setupClient.CheckEmailAvailability(mailCtx, cand.email)
-		if checkErr != nil {
-			slog.WarnContext(mailCtx, "apple_native_recovery_first_mailbox_failed",
-				"account_id", accountID, "stage", "availability", "error_category", post2FAFailureSummary(checkErr))
-			return
-		}
-		if !available {
-			continue
-		}
-		if !checkStrictSource() {
-			return
-		}
-		operationID := rand.Text()
-		started, beginErr := progressRepo.BeginMailSetup(mailCtx, expectedAccount, cand.email, operationID)
-		if beginErr != nil || !started {
-			return
-		}
-		finishOp := func(nextState string) (bool, error) {
-			saveCtx, cancel := context.WithTimeout(context.WithoutCancel(mailCtx), 5*time.Second)
-			defer cancel()
-			return progressRepo.FinishMailSetup(saveCtx, expectedAccount, operationID, nextState)
-		}
-
-		activated, activateErr := setupClient.ActivateEmail(mailCtx, cand.email, cand.patternID)
-		if activateErr != nil {
-			beforeWrite := setupClient.ActivationFailedBeforeWrite() ||
-				errors.Is(activateErr, ErrICloudMailInvalidFormat) ||
-				errors.Is(activateErr, ErrICloudMailUnavailable)
-			if beforeWrite {
-				released, finErr := finishOp("missing")
-				if (errors.Is(activateErr, ErrICloudMailUnavailable) || errors.Is(activateErr, ErrICloudMailInvalidFormat)) && finErr == nil && released {
-					continue
-				}
-				slog.WarnContext(mailCtx, "apple_native_recovery_first_mailbox_failed",
-					"account_id", accountID, "stage", "activate_before_write", "error_category", post2FAFailureSummary(activateErr))
-				return
-			}
-			if errors.Is(activateErr, applenative.ErrICloudTermsStillPending) {
-				_ = persistStrictSetup("", false, false)
-			}
-			_, _ = finishOp("unconfirmed")
-			slog.WarnContext(mailCtx, "apple_native_recovery_first_mailbox_failed",
-				"account_id", accountID, "stage", "activate", "error_category", post2FAFailureSummary(activateErr))
-			return
-		}
-
-		claimed := strings.ToLower(strings.TrimSpace(activated))
-		if !isAppleICloudMailboxAddress(claimed) {
-			_, _ = finishOp("unconfirmed")
-			return
-		}
-		if persistErr := persistStrictSetup(claimed, termsClean, false); persistErr != nil {
-			_, _ = finishOp("unconfirmed")
-			if !errors.Is(persistErr, store.ErrNativeAccountChanged) {
-				slog.WarnContext(mailCtx, "apple_native_recovery_first_mailbox_failed",
-					"account_id", accountID, "stage", "persist_strict", "error_category", post2FAFailureSummary(persistErr))
-			}
-			return
-		}
-		changed, finErr := finishOp("ready")
-		if finErr != nil {
-			return
-		}
-		if !changed {
-			saveCtx, cancel := context.WithTimeout(context.WithoutCancel(mailCtx), 5*time.Second)
-			curProg, progErr := progressRepo.GetMailSetupProgress(saveCtx, expectedAccount)
-			cancel()
-			if progErr != nil || curProg.OperationID != operationID || curProg.State != "ready" {
-				return
-			}
-		}
-		refreshAndSwitchNativeMail(claimed, termsClean)
-		return
+	if checkStrictSource() {
+		slog.InfoContext(mailCtx, "apple_native_recovery_mailbox_manual_activation_required",
+			"account_id", accountID,
+			"terms_clean", termsClean)
 	}
 }
 
@@ -1632,4 +1589,60 @@ func (s *Service) nativeRecoveryCode(ctx context.Context, accountID int64, gener
 		case <-timer.C:
 		}
 	}
+}
+
+func (s *Service) loginNativeDelegatesWithRecoveryTermsBridge(
+	ctx context.Context,
+	account domain.Account,
+	configuredRegion string,
+	password []byte,
+	state *applenative.GSALogin,
+	roundTripper http.RoundTripper,
+	headers map[string]string,
+	client *applenative.GSAClient,
+) (applenative.DelegateTokens, error) {
+	regionCtx := context.WithValue(ctx, nativeRegionContextKey{}, configuredRegion)
+	delegate, err := s.loginNativeDelegates(regionCtx, account, state, roundTripper, headers, client)
+	if err == nil || !shouldRetryNativeDelegateTermsViaWeb(err) {
+		return delegate, err
+	}
+	repairBridge := s.accountRepairBridge()
+	if repairBridge == nil {
+		return delegate, err
+	}
+	if paceErr := s.WaitSensitiveOpPaceForAccount(ctx, account); paceErr != nil {
+		return applenative.DelegateTokens{}, paceErr
+	}
+	termsRegion := resolveNativeDelegateTermsRegion(err, s.resolveAccountNativeRegion(regionCtx, account.ID))
+	accepted, termsErr := repairBridge.BridgeAcceptTermsPre2FA(ctx, account.ID, string(password), termsRegion, "")
+	if termsErr == nil && accepted {
+		if paceErr := s.WaitSensitiveOpPaceForAccount(ctx, account); paceErr != nil {
+			return applenative.DelegateTokens{}, paceErr
+		}
+		freshHeaders, hErr := client.Headers(ctx)
+		if hErr == nil {
+			retryDelegate, retryErr := s.loginNativeDelegates(regionCtx, account, state, roundTripper, freshHeaders, client)
+			if retryErr == nil {
+				return retryDelegate, nil
+			}
+			if isFatalTermsBridgeError(retryErr) {
+				return applenative.DelegateTokens{}, retryErr
+			}
+			return applenative.DelegateTokens{}, applenative.PreferDelegateError(err, retryErr)
+		}
+		if isFatalTermsBridgeError(hErr) {
+			return applenative.DelegateTokens{}, hErr
+		}
+		return applenative.DelegateTokens{}, err
+	}
+	if isFatalTermsBridgeError(termsErr) {
+		return applenative.DelegateTokens{}, termsErr
+	}
+	if termsErr != nil {
+		slog.WarnContext(ctx, "apple_native_pre2fa_terms_bridge_failed",
+			"account_id", account.ID,
+			"stage", "recovery_delegate_rejected",
+			"error_category", post2FAFailureSummary(termsErr))
+	}
+	return applenative.DelegateTokens{}, err
 }

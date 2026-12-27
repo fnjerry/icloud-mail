@@ -259,20 +259,15 @@ func (s *Service) standbyWebAutoHealAllowed(ctx context.Context, account domain.
 	if err != nil {
 		return false, err
 	}
-	unauthenticated, stale, lastConfirmed, err := s.standbyWebChannelNeedsHeal(ctx, account.ID, channel, standbyWebRefreshInterval)
+	if nativeHealthy && domain.NormalizeReceiveMode(account.ReceiveMode) != domain.ReceiveModeWebmail {
+		// Native-First: healthy native accounts do not proactively spin up or
+		// periodically refresh standby Web sessions in the background unless
+		// explicitly demanded (handled before standby auto-heal).
+		return false, nil
+	}
+	unauthenticated, stale, _, err := s.standbyWebChannelNeedsHeal(ctx, account.ID, channel, standbyWebRefreshInterval)
 	if err != nil {
 		return false, err
-	}
-	if nativeHealthy {
-		// Native-First: do not proactively spin up unauthenticated Web sessions
-		// in the background when a healthy native device session is active; only
-		// refresh an already-authenticated standby session after the stretched,
-		// jittered baseline elapses (explicit demand is handled before this).
-		if unauthenticated {
-			return false, nil
-		}
-		threshold := s.effectiveStandbyWebRefreshInterval(ctx, account.ID, channel, lastConfirmed)
-		return lastConfirmed == nil || !s.now().Before(lastConfirmed.Add(threshold)), nil
 	}
 	return unauthenticated || stale, nil
 }
@@ -535,6 +530,8 @@ func webmailReceiveChannel(account domain.Account, channel string) bool {
 	return channel == domain.AutoLoginChannelICloudWeb && domain.NormalizeReceiveMode(account.ReceiveMode) == domain.ReceiveModeWebmail
 }
 
+const channelDemandTTL = 10 * time.Minute
+
 func hasUnsatisfiedChannelDemand(state domain.AccountAutoLoginState, configRevision int64, lastConfirmed *time.Time) bool {
 	return state.ConfigRevision == configRevision && state.DemandedAt != nil &&
 		(state.LastSuccessAt == nil || state.DemandedAt.After(*state.LastSuccessAt)) &&
@@ -543,6 +540,13 @@ func hasUnsatisfiedChannelDemand(state domain.AccountAutoLoginState, configRevis
 
 // Manual sign-ins and session refreshes can satisfy demand without updating the auto-login state.
 func (s *Service) channelDemandPending(ctx context.Context, config domain.AccountAutoLoginConfig, channel string, state domain.AccountAutoLoginState, info *SessionInfo) bool {
+	now := time.Now().UTC()
+	if s.now != nil {
+		now = s.now()
+	}
+	if state.DemandedAt == nil || state.DemandedAt.After(now) || !now.Before(state.DemandedAt.Add(channelDemandTTL)) {
+		return false
+	}
 	if !hasUnsatisfiedChannelDemand(state, config.Revision, nil) {
 		return false
 	}

@@ -545,7 +545,10 @@ func (s *Service) BridgeAcceptTermsPre2FA(ctx context.Context, accountID int64, 
 		return false, ErrSavedCredentialsRequired
 	}
 	var accepted bool
-	err = s.withForwardingOperation(ctx, accountID, func(_ context.Context, appleCtx context.Context, acc domain.Account) error {
+	// Pre-2FA terms acceptance does not read or mutate saved web sessions; avoid
+	// taking acquireOperation so native recovery called under an HME operation
+	// cannot self-reenter or AB-BA deadlock with WithCodePermit.
+	err = s.withRuntimeAccountProxy(ctx, accountID, func(_ context.Context, appleCtx context.Context, acc domain.Account) error {
 		ok, callErr := preClient.AcceptPendingICloudTermsPre2FA(
 			appleCtx,
 			acc.LoginID(),
@@ -801,37 +804,31 @@ func isAccountRepairPostAuthSetupUnavailable(err error) bool {
 }
 
 func (s *Service) completeAccountRepairWebTerms(ctx context.Context, accountID int64, locale, region string, autoVerified, freshAuth bool) (ICloudMailBridgeResult, error) {
-	if _, setupErr := s.icloudMailSetupClient(); setupErr == nil {
-		res, termsErr := s.runWebTermsOnly(ctx, accountID, locale)
-		if termsErr != nil {
-			if freshAuth && isAccountRepairPostAuthSetupUnavailable(termsErr) {
-				return ICloudMailBridgeResult{
-					Status:        "ready",
-					TermsAccepted: true,
-					AutoVerified:  autoVerified,
-					Region:        publicRegion(region),
-					UpdatedAt:     s.now().UTC(),
-				}, nil
-			}
-			return ICloudMailBridgeResult{
-				Status:       "web_authenticated_terms_pending",
-				AutoVerified: autoVerified,
-				Region:       publicRegion(region),
-			}, termsErr
-		}
-		res.AutoVerified = autoVerified
-		if res.Region == "" {
-			res.Region = publicRegion(region)
-		}
-		return res, nil
+	_, setupErr := s.icloudMailSetupClient()
+	if setupErr != nil {
+		return ICloudMailBridgeResult{
+			Status:        "web_authenticated_terms_pending",
+			TermsAccepted: false,
+			AutoVerified:  autoVerified,
+			Region:        publicRegion(region),
+			UpdatedAt:     s.now().UTC(),
+		}, setupErr
 	}
-	return ICloudMailBridgeResult{
-		Status:        "ready",
-		TermsAccepted: true,
-		AutoVerified:  autoVerified,
-		Region:        publicRegion(region),
-		UpdatedAt:     s.now().UTC(),
-	}, nil
+	res, termsErr := s.runWebTermsOnly(ctx, accountID, locale)
+	if termsErr != nil {
+		return ICloudMailBridgeResult{
+			Status:        "web_authenticated_terms_pending",
+			TermsAccepted: false,
+			AutoVerified:  autoVerified,
+			Region:        publicRegion(region),
+			UpdatedAt:     s.now().UTC(),
+		}, termsErr
+	}
+	res.AutoVerified = autoVerified
+	if res.Region == "" {
+		res.Region = publicRegion(region)
+	}
+	return res, nil
 }
 
 // BridgeStartAccountRepair initiates the web IDMSA/Setup account repair and
@@ -843,6 +840,7 @@ func (s *Service) BridgeStartAccountRepair(
 	useSavedCredentials, useLocalDeviceCode bool,
 	preferredRegion, locale string,
 ) (ICloudMailBridgeResult, error) {
+	defer s.beginForegroundAuth()()
 	account, resolvedPassword, appleRegion, err := s.resolveBridgeCredentialsAndRegion(ctx, accountID, password, useSavedCredentials, preferredRegion)
 	password = ""
 	defer func() { resolvedPassword = "" }()
@@ -870,12 +868,12 @@ func (s *Service) BridgeStartAccountRepair(
 		}
 		if isAccountRepairPostAuthExchangeFailure(authErr) {
 			return ICloudMailBridgeResult{
-				Status:        "ready",
-				TermsAccepted: true,
+				Status:        "web_authenticated_terms_pending",
+				TermsAccepted: false,
 				AutoVerified:  useLocalDeviceCode,
 				Region:        publicRegion(string(appleRegion)),
 				UpdatedAt:     s.now().UTC(),
-			}, nil
+			}, authErr
 		}
 		return ICloudMailBridgeResult{}, authErr
 	}
@@ -894,6 +892,7 @@ func (s *Service) BridgeVerifyAccountRepair(
 	phoneID int64,
 	locale string,
 ) (ICloudMailBridgeResult, error) {
+	defer s.beginForegroundAuth()()
 	if strings.EqualFold(strings.TrimSpace(action), "complete_terms") {
 		return s.completeAccountRepairWebTerms(ctx, accountID, locale, "", false, false)
 	}
@@ -914,10 +913,10 @@ func (s *Service) BridgeVerifyAccountRepair(
 		}
 		if isAccountRepairPostAuthExchangeFailure(err) {
 			return ICloudMailBridgeResult{
-				Status:        "ready",
-				TermsAccepted: true,
+				Status:        "web_authenticated_terms_pending",
+				TermsAccepted: false,
 				UpdatedAt:     s.now().UTC(),
-			}, nil
+			}, err
 		}
 		return ICloudMailBridgeResult{}, err
 	}

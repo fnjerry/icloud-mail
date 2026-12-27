@@ -14,13 +14,26 @@ import (
 // NotifyAutomaticLogin coalesces account changes without doing database or
 // network I/O on the caller. Eligibility is checked again before any login.
 func (s *Service) NotifyAutomaticLogin(id int64) {
-	if id < 1 {
+	s.NotifyAutomaticLogins([]int64{id})
+}
+
+func (s *Service) NotifyAutomaticLogins(accountIDs []int64) {
+	if s == nil || len(accountIDs) == 0 {
 		return
 	}
 	s.autoLoginEventMu.Lock()
 	defer s.autoLoginEventMu.Unlock()
 	s.initAutomaticLoginEvents()
-	s.autoLoginEvents[id] = struct{}{}
+	queued := false
+	for _, id := range accountIDs {
+		if id > 0 {
+			s.autoLoginEvents[id] = struct{}{}
+			queued = true
+		}
+	}
+	if !queued {
+		return
+	}
 	select {
 	case s.autoLoginWake <- struct{}{}:
 	default:
@@ -110,7 +123,7 @@ func (s *Service) RunAutomaticLogin(ctx context.Context, logger *slog.Logger) {
 			defer finish()
 			callCtx, cancel := context.WithTimeout(flowCtx, 210*time.Second)
 			defer cancel()
-			for _, channel := range []string{domain.AutoLoginChannelAppleAccount, domain.AutoLoginChannelICloudWeb} {
+			for _, channel := range s.orderedAutomaticLoginChannels(config.AccountID) {
 				if callCtx.Err() != nil {
 					break
 				}

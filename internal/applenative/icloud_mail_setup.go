@@ -22,13 +22,11 @@ import (
 )
 
 const (
-	nativeSetupGlobalOrigin       = "https://setup.icloud.com"
-	nativeSetupChinaOrigin        = "https://setup.icloud.com.cn"
-	nativeGetTermsPath            = "/setup/ws/1/getTerms"
-	nativeRepairDonePath          = "/setup/ws/1/repairDone"
-	maxNativeSetupRedirects       = 5
-	nativeSetupClientBuildNumber  = "2534Project66"
-	nativeSetupClientMasteringNum = "2534B22"
+	nativeSetupGlobalOrigin = "https://setup.icloud.com"
+	nativeSetupChinaOrigin  = "https://setup.icloud.com.cn"
+	nativeGetTermsPath      = "/setup/ws/1/getTerms"
+	nativeRepairDonePath    = "/setup/ws/1/repairDone"
+	maxNativeSetupRedirects = 5
 )
 
 var (
@@ -543,8 +541,6 @@ func (c *ICloudMailSetupClient) doRequestSpec(ctx context.Context, method, endpo
 	currentMethod := method
 	currentURL := u
 	currentPayload := payload
-	retriedGlobal := false
-	visitedGlobal := false
 	postWriteRedirect := false
 	visited := make(map[string]bool, maxNativeSetupRedirects+1)
 	accept := spec.accept
@@ -587,7 +583,6 @@ func (c *ICloudMailSetupClient) doRequestSpec(ctx context.Context, method, endpo
 		}
 		visited[currentMethod+" "+currentURL.String()] = true
 		if strings.EqualFold(currentOrigin, nativeSetupGlobalOrigin) {
-			visitedGlobal = true
 			if spec.attemptedGlobal != nil {
 				*spec.attemptedGlobal = true
 			}
@@ -771,25 +766,6 @@ func (c *ICloudMailSetupClient) doRequestSpec(ctx context.Context, method, endpo
 					currentURL = &nextURL
 					continue
 				}
-			}
-		}
-
-		if !postWriteRedirect && strings.HasSuffix(currentOrigin, ".icloud.com.cn") &&
-			(status == http.StatusUnauthorized || status == http.StatusNotFound || (status == http.StatusNotImplemented && !(spec.termsJSON && spec.isWrite))) {
-			c.setupOrigin = ""
-			for _, key := range []string{"accountSettingsURL", "nativeSetupOrigin", "setupOrigin"} {
-				if strings.HasSuffix(nativeOriginFromEndpoint(c.cache[key]), ".icloud.com.cn") {
-					delete(c.cache, key)
-				}
-			}
-			fallback := *currentURL
-			fallback.Host = strings.TrimPrefix(nativeSetupGlobalOrigin, "https://")
-			if !visitedGlobal && !retriedGlobal && hop < maxNativeSetupRedirects && !visited[currentMethod+" "+fallback.String()] {
-				retriedGlobal = true
-				clear(body)
-				writeAcceptedTermsHeader = ""
-				currentURL = &fallback
-				continue
 			}
 		}
 
@@ -1031,11 +1007,29 @@ func hasValidNativeAccountSettings(doc map[string]any, extracted map[string]stri
 
 func (c *ICloudMailSetupClient) Inspect(ctx context.Context) (NativeICloudSetupStatus, error) {
 	c.confirmedTermsStatus = nil
-	endpoint := c.cache["accountSettingsURL"]
-	if endpoint == "" {
-		endpoint = storageSettingsURL
+	// Guizhou iCloud (setup.icloud.com.cn / p*-setup.icloud.com.cn) returns HTTP 401/404/501
+	// on /setup/get_account_settings; Apple serves CN partition discovery from setup.icloud.com.
+	endpoints := []string{storageSettingsURL}
+	if custom := c.cache["accountSettingsURL"]; custom != "" && custom != storageSettingsURL {
+		endpoints = []string{custom, storageSettingsURL}
 	}
-	body, _, status, finalURL, reqErr := c.doRequest(ctx, http.MethodPost, endpoint, nil, false)
+	var (
+		body     []byte
+		status   int
+		finalURL string
+		reqErr   error
+	)
+	for idx, endpoint := range endpoints {
+		body, _, status, finalURL, reqErr = c.doRequest(ctx, http.MethodPost, endpoint, nil, false)
+		if idx == 0 && len(endpoints) > 1 &&
+			(strings.Contains(strings.ToLower(endpoint), ".icloud.com.cn/") || strings.Contains(strings.ToLower(finalURL), ".icloud.com.cn/")) &&
+			(status == http.StatusUnauthorized || status == http.StatusNotFound || status == http.StatusNotImplemented) {
+			clear(body)
+			delete(c.cache, "accountSettingsURL")
+			continue
+		}
+		break
+	}
 	defer clear(body)
 	if reqErr != nil {
 		if errors.Is(reqErr, ErrNativeSessionExpired) && isNativeSetupBridgeStatus(status) &&
@@ -1321,22 +1315,13 @@ func parseNativeTermsVersion(value any) (int, bool) {
 
 func (c *ICloudMailSetupClient) setupActionURL(origin, path string) string {
 	q := url.Values{}
-	q.Set("clientBuildNumber", nativeSetupClientBuildNumber)
-	q.Set("clientMasteringNumber", nativeSetupClientMasteringNum)
-	clientID := strings.TrimSpace(c.cache["nativeClientID"])
-	if clientID == "" {
-		clientID = strings.TrimSpace(lookupFamilyHeader(c.headers, "X-Mme-Device-Id"))
-	}
-	if clientID == "" {
-		clientID = strings.TrimSpace(c.session.ADSID)
-	}
-	if clientID != "" {
-		q.Set("clientId", clientID)
-	}
 	if dsid := numericDSID(c.session.DSID); dsid != "" {
 		q.Set("dsid", dsid)
 	}
-	return origin + path + "?" + q.Encode()
+	if encoded := q.Encode(); encoded != "" {
+		return origin + path + "?" + encoded
+	}
+	return origin + path
 }
 
 func (c *ICloudMailSetupClient) AcceptTerms(ctx context.Context, locale string) (retErr error) {
@@ -1901,7 +1886,7 @@ func (c *ICloudMailSetupClient) acceptTermsViaIOSBuddy(ctx context.Context) (ret
 		clear(body)
 		return reqErr
 	}
-	if (reqErr != nil || status < 200 || status >= 300) && !triedGlobal && startOrigin != nativeSetupGlobalOrigin && isDefinitePreWriteStatus(status) {
+	if (reqErr != nil || status < 200 || status >= 300) && !triedGlobal && startOrigin != nativeSetupGlobalOrigin && !strings.HasSuffix(startOrigin, ".icloud.com.cn") && isDefinitePreWriteStatus(status) {
 		clear(body)
 		c.setupOrigin = ""
 		startURL = nativeSetupGlobalOrigin + "/setup/iosbuddy/ui/genericTermsUI"
@@ -2215,7 +2200,7 @@ func (c *ICloudMailSetupClient) doSetupWebFormPOSTWithRedirect(ctx context.Conte
 	}
 	origin := c.activeSetupOrigin()
 	body, _, status, _, err := c.doRequestSpec(ctx, http.MethodPost, origin+path, payload, spec)
-	if origin != nativeSetupGlobalOrigin && !triedGlobal {
+	if origin != nativeSetupGlobalOrigin && !strings.HasSuffix(origin, ".icloud.com.cn") && !triedGlobal {
 		canRetryGlobal := false
 		if isWrite {
 			// For mailbox write calls, NEVER re-submit on 500/408/409/network errors or after a 303 write redirect.
@@ -2313,35 +2298,6 @@ func parseNativeEmailSuggestions(body []byte) ([]NativeEmailSuggestion, error) {
 	return extractNativeEmailSuggestionItems(rawItems)
 }
 
-func (c *ICloudMailSetupClient) setupWebEmailSuggestions(ctx context.Context) ([]NativeEmailSuggestion, error) {
-	body, status, err := c.doSetupWebFormPOST(ctx, "/setup/web/activate_email/_", url.Values{"meEmail": {"_"}}, false)
-	defer clear(body)
-	if err != nil {
-		return nil, err
-	}
-	if status != http.StatusOK {
-		doc, _ := plusDocument(body)
-		return nil, mailboxResponseError(doc, status)
-	}
-	if doc, ok := plusDocument(body); ok && doc != nil {
-		if list, hasSuggestions := doc["suggestions"].([]any); hasSuggestions && len(list) == 0 {
-			// Legacy /setup/web/activate_email/_ rejects native Basic Auth with
-			// {"success":false,"usernameErrorCode":-1,"suggestions":[]} (with or without
-			// extra error text) instead of returning official recommendations. Signal
-			// ErrNativeSetupBridgeRequired unless Apple explicitly reported terms/session/rate-limit.
-			code, hasCode := familyNumericStatus(doc["usernameErrorCode"])
-			success, hasSuccess := doc["success"].(bool)
-			if (hasCode && code == -1) || (hasSuccess && !success) {
-				if mErr := mailboxResponseError(doc, status); errors.Is(mErr, ErrICloudTermsStillPending) || errors.Is(mErr, ErrRateLimited) || errors.Is(mErr, ErrNativeSessionExpired) {
-					return nil, mErr
-				}
-				return nil, ErrNativeSetupBridgeRequired
-			}
-		}
-	}
-	return parseNativeEmailSuggestions(body)
-}
-
 func evaluateMailboxAvailabilityDoc(doc map[string]any, status int, allowSuccessWithoutFlag bool) (bool, bool, error) {
 	var (
 		availVal, isAvailVal       any
@@ -2386,35 +2342,23 @@ func evaluateMailboxAvailabilityDoc(doc map[string]any, status int, allowSuccess
 }
 
 func (c *ICloudMailSetupClient) EmailSuggestions(ctx context.Context) ([]NativeEmailSuggestion, error) {
+	// Do not probe legacy POST /setup/web/activate_email/_ with native Basic Auth;
+	// hand off cleanly via ErrNativeSetupBridgeRequired when MCCGateway is absent.
 	base, err := c.resolveMCCGatewayURL(ctx)
 	if err != nil {
-		if errors.Is(err, ErrNativeSetupBridgeRequired) {
-			return c.setupWebEmailSuggestions(ctx)
-		}
 		return nil, err
 	}
 	endpoint := base + "/mailacct/v1/web/emailSuggestions?entryPoint=USER_LAUNCH"
 	body, _, status, _, err := c.doRequest(ctx, http.MethodGet, endpoint, nil, true)
 	defer clear(body)
 	if err != nil {
-		if errors.Is(err, ErrNativeSetupBridgeRequired) {
-			return c.setupWebEmailSuggestions(ctx)
-		}
 		return nil, err
 	}
 	if status != http.StatusOK {
 		doc, _ := plusDocument(body)
-		mErr := mailboxResponseError(doc, status)
-		if errors.Is(mErr, ErrNativeSetupBridgeRequired) {
-			return c.setupWebEmailSuggestions(ctx)
-		}
-		return nil, mErr
+		return nil, mailboxResponseError(doc, status)
 	}
-	suggestions, pErr := parseNativeEmailSuggestions(body)
-	if errors.Is(pErr, ErrNativeSetupBridgeRequired) {
-		return c.setupWebEmailSuggestions(ctx)
-	}
-	return suggestions, pErr
+	return parseNativeEmailSuggestions(body)
 }
 
 func (c *ICloudMailSetupClient) CheckEmailAvailability(ctx context.Context, email string) (bool, error) {

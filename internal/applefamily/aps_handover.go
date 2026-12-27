@@ -55,14 +55,17 @@ func (s *Service) apsAvailability(ctx context.Context, account domain.Account) (
 	if s.cipher == nil && account.Proxy != nil && account.Proxy.Enabled {
 		return "INVALID_PROXY_CONFIG", "账号独立代理配置有误，请先修正代理地址", nil
 	}
-	proxy, err := s.accountProxy(account)
-	if err != nil || proxy.Endpoint != "" && proxy.Validate() != nil {
+	proxy, _, err := s.resolveAccountEgress(ctx, account)
+	if err != nil && !errors.Is(err, ErrDedicatedProxyRequired) {
+		return "INVALID_PROXY_CONFIG", "账号独立代理配置有误，请先修正代理地址", nil
+	}
+	if err == nil && proxy.Endpoint != "" && proxy.Validate() != nil {
 		return "INVALID_PROXY_CONFIG", "账号独立代理配置有误，请先修正代理地址", nil
 	}
 	if s.IsPanicStopActive(ctx) {
 		return "ANTIBAN_PANIC_STOP", "全局防封急停已开启，暂停新建推送连接", nil
 	}
-	if s.AntiBanPolicy(ctx).RequireDedicatedProxy && proxy.Endpoint == "" {
+	if errors.Is(err, ErrDedicatedProxyRequired) {
 		return "DEDICATED_PROXY_REQUIRED", "已开启严格独立代理模式，请先配置账号独立代理", nil
 	}
 	return "", "", nil
@@ -189,12 +192,23 @@ func (s *Service) seedAPSConnectionJobs(ctx context.Context, accountID int64) er
 		r.mu.Unlock()
 		return ErrRuntimeNotOwner
 	}
-	lease, group := a.lease, a.group
+	lease, group, accountEnabled := a.lease, a.group, a.account.Enabled
 	r.mu.Unlock()
+	if s.repo != nil {
+		current, err := s.repo.GetAccount(ctx, accountID)
+		if err != nil {
+			return err
+		}
+		accountEnabled = current.Enabled
+	}
 	// The first plan may have been seeded while APS was disabled. Publish these
 	// recurring jobs separately so enabling it does not leave keepalive unscheduled.
 	for _, plan := range runtimeJobPlans {
-		if plan.kind != RuntimeJobAPSHeartbeat && plan.kind != RuntimeJobDeviceRegistration && plan.kind != RuntimeJobAPSCertificate {
+		if !accountEnabled {
+			if plan.kind != RuntimeJobAPSHeartbeat {
+				continue
+			}
+		} else if plan.kind != RuntimeJobAPSHeartbeat && plan.kind != RuntimeJobDeviceRegistration && plan.kind != RuntimeJobAPSCertificate {
 			continue
 		}
 		_, err := r.repo.SeedRuntimeJob(ctx, lease, store.AccountJob{AccountID: accountID, JobType: plan.kind,

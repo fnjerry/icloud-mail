@@ -67,6 +67,35 @@ func (r *ActiveReceiver) Close() {
 	r.wg.Wait()
 }
 
+// CancelAccount immediately stops any active worker for accountID (for example
+// when its egress proxy or credentials are evicted).
+func (r *ActiveReceiver) CancelAccount(accountID int64) {
+	if r == nil || accountID < 1 {
+		return
+	}
+	r.mu.Lock()
+	w := r.workers[accountID]
+	if w != nil {
+		w.cancel()
+	}
+	r.mu.Unlock()
+}
+
+// Healthy reports whether an active on-demand receiver currently has a live
+// IMAP notification connection and has completed at least one clean sync.
+func (r *ActiveReceiver) Healthy(accountID int64) bool {
+	if r == nil || accountID < 1 {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || (r.ctx != nil && r.ctx.Err() != nil) {
+		return false
+	}
+	w := r.workers[accountID]
+	return w != nil && !w.closed && w.ctx.Err() == nil && w.connected && w.err == nil && !w.lastSync.IsZero()
+}
+
 func (r *ActiveReceiver) SyncAlias(ctx context.Context, aliasID int64) error {
 	repo, ok := r.manager.repo.(aliasDemandRepository)
 	if !ok {
@@ -98,7 +127,7 @@ func (r *ActiveReceiver) SyncAlias(ctx context.Context, aliasID int64) error {
 		r.stopIsolatedAccount(account.ID)
 		return err
 	}
-	if !r.manager.selfHealManaged() && domain.NormalizeReceiveMode(account.ReceiveMode) != domain.ReceiveModeNative && domain.IsIMAPAuthenticationFailure(account.LastSyncError) {
+	if !r.manager.isValidSelfHealProbe(ctx, account.ID) && domain.NormalizeReceiveMode(account.ReceiveMode) != domain.ReceiveModeNative && domain.IsIMAPAuthenticationFailure(account.LastSyncError) {
 		return domain.ErrIMAPAuthenticationPaused
 	}
 	identity, err := nativeMailIdentity(ctx, r.manager.repo, r.manager.cipher, account)
@@ -230,24 +259,24 @@ func (r *ActiveReceiver) watchAccount(w *activeReceiverWorker) {
 		w.cancel()
 		return
 	}
-	if domain.NormalizeReceiveMode(w.account.ReceiveMode) == domain.ReceiveModeNative {
-		// Let the first receive discover ATOKEN support before opening IDLE.
-		r.mu.Lock()
-		for w.committed == 0 && !w.closed {
-			changed := w.changed
-			r.mu.Unlock()
-			select {
-			case <-w.ctx.Done():
-				return
-			case <-changed:
-			}
-			r.mu.Lock()
-		}
-		closed := w.closed
+	// Let the initial demand sync establish and reuse the hot IMAP session
+	// (and discover ATOKEN support for native accounts) before opening IDLE,
+	// preventing cold-start session.slot contention between watch and first sync.
+	r.mu.Lock()
+	for w.committed == 0 && !w.closed {
+		changed := w.changed
 		r.mu.Unlock()
-		if closed {
+		select {
+		case <-w.ctx.Done():
 			return
+		case <-changed:
 		}
+		r.mu.Lock()
+	}
+	closed := w.closed
+	r.mu.Unlock()
+	if closed {
+		return
 	}
 	retry := 30 * time.Second
 	for w.ctx.Err() == nil {
@@ -278,7 +307,9 @@ func (r *ActiveReceiver) watchAccount(w *activeReceiverWorker) {
 			w.cancel()
 			return
 		}
-		if err != nil && (errors.Is(err, domain.ErrNativeMailUnavailable) || errors.Is(err, mailfetch.ErrIdleUnsupported) || !r.manager.selfHealManaged() && domain.IsIMAPAuthenticationFailure(err.Error())) {
+		if err != nil && (errors.Is(err, domain.ErrNativeMailUnavailable) || errors.Is(err, mailfetch.ErrIdleUnsupported) ||
+			(domain.NormalizeReceiveMode(w.account.ReceiveMode) != domain.ReceiveModeNative && domain.IsIMAPAuthenticationFailure(err.Error())) ||
+			(!r.manager.selfHealManaged() && domain.IsIMAPAuthenticationFailure(err.Error()))) {
 			return
 		}
 		r.manager.logger.Warn("活跃主号通知连接中断，将退避重连", "account_id", w.account.ID,
@@ -361,15 +392,17 @@ func (r *ActiveReceiver) run(w *activeReceiverWorker) {
 			} else {
 				w.err = err
 				failures++
+				staticAuthFailed := domain.NormalizeReceiveMode(w.account.ReceiveMode) != domain.ReceiveModeNative &&
+					(domain.IsIMAPAuthenticationFailure(err.Error()) || errors.Is(err, domain.ErrIMAPAuthenticationPaused))
 				backoff := min(r.retryMinimum*time.Duration(1<<min(failures-1, 4)), 30*time.Second)
-				if domain.IsIMAPAuthenticationFailure(err.Error()) || errors.Is(err, ErrAccountQuarantined) {
+				if staticAuthFailed || domain.IsIMAPAuthenticationFailure(err.Error()) || errors.Is(err, ErrAccountQuarantined) {
 					backoff = r.idleTTL
 				}
 				w.nextTry = time.Now().Add(backoff + time.Duration(rand.Int64N(int64(backoff/4)+1)))
 				close(w.changed)
 				w.changed = make(chan struct{})
 				r.mu.Unlock()
-				if isolated {
+				if isolated || staticAuthFailed {
 					return
 				}
 				continue
@@ -408,7 +441,7 @@ func (r *ActiveReceiver) run(w *activeReceiverWorker) {
 				identity, identityErr := nativeMailIdentity(w.ctx, r.manager.repo, r.manager.cipher, account)
 				if !account.Enabled || mailboxWatchIdentity(account) != mailboxWatchIdentity(w.account) ||
 					identityErr == nil && identity != w.identity ||
-					!r.manager.selfHealManaged() && domain.NormalizeReceiveMode(account.ReceiveMode) != domain.ReceiveModeNative && domain.IsIMAPAuthenticationFailure(account.LastSyncError) || errors.Is(transportErr, ErrReceiveModeUnconfigured) ||
+					domain.NormalizeReceiveMode(account.ReceiveMode) != domain.ReceiveModeNative && domain.IsIMAPAuthenticationFailure(account.LastSyncError) || errors.Is(transportErr, ErrReceiveModeUnconfigured) ||
 					transportErr == nil && transport != store.MailTransportIMAP && transport != store.MailTransportNative {
 					timer.Stop()
 					return

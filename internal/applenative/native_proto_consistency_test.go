@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -32,7 +33,7 @@ func TestAppleSiliconPresetsAndLegacyConsistency(t *testing.T) {
 		"mba_m4_2025":  {model: "Mac16,12", board: "J713AP", buildNum: 2100},
 		"mba_m3_2024":  {model: "Mac15,12", board: "J613AP", buildNum: 2100},
 		"mini_m4_2024": {model: "Mac16,10", board: "J773gAP", buildNum: 2100},
-		"imac_m4_2024": {model: "Mac16,3", board: "J623AP", buildNum: 2100},
+		"imac_m4_2024": {model: "Mac16,3", board: "J624AP", buildNum: 2100},
 	}
 	for id, want := range wantBoards {
 		preset, ok := GetDevicePreset(id)
@@ -164,14 +165,14 @@ func TestAnisetteClientHeaders_DoesNotHardcodeUTCorEnUS(t *testing.T) {
 }
 
 func TestStoreSession_UnifiedUA_DynamicAttempt_StopOnEmptyOrWAF_AndJitterBackoff(t *testing.T) {
-	t.Run("retry increments attempt and keeps unified Configurator/2.18 UA", func(t *testing.T) {
+	t.Run("pre-send dial retry increments attempt and keeps unified Configurator/2.18 UA", func(t *testing.T) {
 		var mu sync.Mutex
 		var attemptsSeen []string
 		var uasSeen []string
 		var sigsSeen []string
 		var callCount atomic.Int32
 
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			raw, _ := io.ReadAll(r.Body)
 			var doc map[string]any
 			_, _ = plist.Unmarshal(raw, &doc)
@@ -182,24 +183,26 @@ func TestStoreSession_UnifiedUA_DynamicAttempt_StopOnEmptyOrWAF_AndJitterBackoff
 			mu.Unlock()
 
 			if callCount.Add(1) == 1 {
-				// Non-empty transient 503 should retry with attempt="2"
-				w.Header().Set("Content-Type", "text/plain")
-				w.WriteHeader(http.StatusServiceUnavailable)
-				_, _ = w.Write([]byte("temporarily unavailable"))
-				return
+				// Pre-send dial failure may retry once when MaxRetryAttempts >= 2.
+				return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
 			}
-			w.Header().Set("X-Set-Apple-Store-Front", "143441-1,29")
-			w.Header().Set("Pod", "42")
-			w.WriteHeader(http.StatusOK)
 			out, _ := plist.Marshal(map[string]any{
 				"dsPersonId":    "100001",
 				"passwordToken": "tok-123",
 			}, plist.XMLFormat)
-			_, _ = w.Write(out)
-		}))
-		defer srv.Close()
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header: http.Header{
+					"X-Set-Apple-Store-Front": {"143441-1,29"},
+					"Pod":                     {"42"},
+				},
+				Body:    io.NopCloser(bytes.NewReader(out)),
+				Request: r,
+			}, nil
+		})
 
-		client := NewStoreClient(familyTestTransport{server: srv, base: srv.Client().Transport}, 5*time.Second)
+		client := NewStoreClient(rt, 5*time.Second)
+		client.MaxRetryAttempts = 2
 		client.retryBackoff = func(int) time.Duration { return 0 }
 		client.sapBag = &StoreSAPBag{AuthEndpoint: storeLoginURL, SetupURL: "https://buy.itunes.apple.com/setup", CertificateURL: "https://buy.itunes.apple.com/cert", Version: 200}
 		client.sapBagGUID = "001122334455"
@@ -288,13 +291,13 @@ func TestStoreSession_UnifiedUA_DynamicAttempt_StopOnEmptyOrWAF_AndJitterBackoff
 
 func TestStorePurchaseAndGiftCard_HeadersSAPAndDynamicAppIDs(t *testing.T) {
 	var (
-		mu             sync.Mutex
-		buyHeaders     http.Header
-		buyPlist       map[string]any
-		giftHeaders    http.Header
-		speedyUA       string
-		buyUA          string
-		giftUA         string
+		mu          sync.Mutex
+		buyHeaders  http.Header
+		buyPlist    map[string]any
+		giftHeaders http.Header
+		speedyUA    string
+		buyUA       string
+		giftUA      string
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -498,12 +501,17 @@ func TestSidecarDeviceOptions_ForwardsOptionalFields(t *testing.T) {
 	if len(seenBodies) != 3 {
 		t.Fatalf("expected 3 sidecar requests, got %d", len(seenBodies))
 	}
-	for i := 0; i < 2; i++ {
-		if seenBodies[i]["upstream_proxy_url"] != "http://10.0.0.2:8080" ||
-			seenBodies[i]["user_agent"] != "akd/1.0 CFNetwork/1568.300.101 Darwin/24.2.0" ||
-			seenBodies[i]["os_version"] != "15.2" {
-			t.Fatalf("request %d missing forwarded options: %v", i, seenBodies[i])
-		}
+	if seenBodies[0]["upstream_proxy_url"] != "http://10.0.0.2:8080" ||
+		seenBodies[0]["user_agent"] != "akd/1.0 CFNetwork/1568.300.101 Darwin/24.2.0" ||
+		seenBodies[0]["os_version"] != "15.2" {
+		t.Fatalf("headers request missing forwarded options: %v", seenBodies[0])
+	}
+	if seenBodies[1]["upstream_proxy_url"] != "http://10.0.0.2:8080" ||
+		seenBodies[1]["os_version"] != "15.2" {
+		t.Fatalf("sap-sign request missing forwarded non-UA options: %v", seenBodies[1])
+	}
+	if ua, exists := seenBodies[1]["user_agent"]; exists {
+		t.Fatalf("sap-sign request must not inherit akd/1.0 user_agent from deviceOptions: %v", ua)
 	}
 	for _, key := range []string{"upstream_proxy_url", "user_agent", "os_version"} {
 		if _, exists := seenBodies[2][key]; exists {
@@ -512,7 +520,7 @@ func TestSidecarDeviceOptions_ForwardsOptionalFields(t *testing.T) {
 	}
 }
 
-func TestStoreBag_UsesUnifiedConfigurator221UA(t *testing.T) {
+func TestStoreBag_UsesUnifiedConfiguratorUA(t *testing.T) {
 	var seenUA, seenApp string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seenUA = r.Header.Get("User-Agent")
@@ -900,8 +908,8 @@ func TestStoreFrameworkState_DiscardsLegacyConfigurator221AndAuthHost(t *testing
 			LastAuthHost:        "auth.itunes.apple.com",
 			ConfiguratorProfile: "Configurator/2.21",
 		})
-		if c.sapBag != nil || c.Configurator221 || c.lastAuthHost != "" {
-			t.Fatalf("legacy Configurator/2.21 state must be discarded: sapBag=%+v c221=%v host=%q", c.sapBag, c.Configurator221, c.lastAuthHost)
+		if c.sapBag != nil || c.ConfiguratorProfileActive || c.lastAuthHost != "" {
+			t.Fatalf("legacy Configurator/2.21 state must be discarded: sapBag=%+v active=%v host=%q", c.sapBag, c.ConfiguratorProfileActive, c.lastAuthHost)
 		}
 	})
 
@@ -918,7 +926,7 @@ func TestStoreFrameworkState_DiscardsLegacyConfigurator221AndAuthHost(t *testing
 		if c.sapBag != nil {
 			t.Fatalf("auth.itunes.apple.com bag endpoint must be discarded, got %+v", c.sapBag)
 		}
-		if !c.Configurator221 {
+		if !c.ConfiguratorProfileActive {
 			t.Fatal("Configurator/2.18 profile should remain active")
 		}
 	})
@@ -934,8 +942,8 @@ func TestStoreFrameworkState_DiscardsLegacyConfigurator221AndAuthHost(t *testing
 			LastAuthHost:        "p25-buy.itunes.apple.com",
 			ConfiguratorProfile: "Configurator/2.18",
 		})
-		if c.sapBag == nil || c.sapBag.AuthEndpoint != "https://p25-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate" || !c.Configurator221 || c.lastAuthHost != "p25-buy.itunes.apple.com" {
-			t.Fatalf("valid Configurator/2.18 buy host snapshot was not preserved: sapBag=%+v c221=%v host=%q", c.sapBag, c.Configurator221, c.lastAuthHost)
+		if c.sapBag == nil || c.sapBag.AuthEndpoint != "https://p25-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/authenticate" || !c.ConfiguratorProfileActive || c.lastAuthHost != "p25-buy.itunes.apple.com" {
+			t.Fatalf("valid Configurator/2.18 buy host snapshot was not preserved: sapBag=%+v active=%v host=%q", c.sapBag, c.ConfiguratorProfileActive, c.lastAuthHost)
 		}
 	})
 }
