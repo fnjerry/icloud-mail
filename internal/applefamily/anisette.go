@@ -18,10 +18,15 @@ import (
 )
 
 const (
-	maxPooledAnisetteClients         = 64
-	anisetteClientInfoTTL            = time.Hour
-	defaultAnisetteReprovisionWindow = 24 * time.Hour
-	defaultAnisetteReprovisionLimit  = 2
+	maxPooledAnisetteClients           = 64
+	anisetteClientInfoTTL              = time.Hour
+	defaultAnisetteReprovisionWindow   = 24 * time.Hour
+	defaultAnisetteReprovisionLimit    = 2
+	defaultAnisetteSaveFailBaseBackoff = 30 * time.Second
+	maxAnisetteSaveFailBackoff         = 10 * time.Minute
+	anisetteSaveFailPruneInterval      = time.Hour
+	anisetteSaveFailFastPruneInterval  = time.Minute
+	anisetteSaveFailPruneThreshold     = 64
 )
 
 var ErrAnisetteReprovisionRateLimited = errors.New("ANISETTE_REPROVISION_RATE_LIMITED")
@@ -95,6 +100,11 @@ type cachedAnisetteInfo struct {
 	expires   time.Time
 }
 
+type anisetteSaveFailState struct {
+	failures   int
+	retryUntil time.Time
+}
+
 type RemoteAnisetteHeaders struct {
 	servers             []string
 	timeout             time.Duration
@@ -105,6 +115,8 @@ type RemoteAnisetteHeaders struct {
 	reprovisionLimit    int
 	reprovisionWindow   time.Duration
 	reprovisionHistory  map[string][]time.Time
+	saveFailStates      map[string]anisetteSaveFailState
+	lastSaveFailPrune   time.Time
 	reprovisionLimiter  AnisetteReprovisionLimiter
 	reprovisionObserver AnisetteReprovisionObserver
 }
@@ -119,6 +131,7 @@ func NewRemoteAnisetteHeaders(servers []string, timeout time.Duration) *RemoteAn
 		reprovisionLimit:   defaultAnisetteReprovisionLimit,
 		reprovisionWindow:  defaultAnisetteReprovisionWindow,
 		reprovisionHistory: make(map[string][]time.Time),
+		saveFailStates:     make(map[string]anisetteSaveFailState),
 	}
 }
 
@@ -176,6 +189,76 @@ func (p *RemoteAnisetteHeaders) reprovisionScopeKey(accountID int64, deviceKey s
 		return "acct:" + strconv.FormatInt(accountID, 10)
 	}
 	return "dev:" + deviceKey
+}
+
+func (p *RemoteAnisetteHeaders) pruneSaveFailStatesLocked(now time.Time, excludeKey string) {
+	if len(p.saveFailStates) == 0 {
+		return
+	}
+	interval := anisetteSaveFailPruneInterval
+	if len(p.saveFailStates) > anisetteSaveFailPruneThreshold {
+		interval = anisetteSaveFailFastPruneInterval
+	}
+	if !p.lastSaveFailPrune.IsZero() && now.Sub(p.lastSaveFailPrune) < interval {
+		return
+	}
+	for k, existing := range p.saveFailStates {
+		if k == excludeKey {
+			continue
+		}
+		if existing.retryUntil.IsZero() || now.Sub(existing.retryUntil) >= defaultAnisetteReprovisionWindow {
+			delete(p.saveFailStates, k)
+		}
+	}
+	p.lastSaveFailPrune = now
+}
+
+func (p *RemoteAnisetteHeaders) checkSaveFailBackoff(scopeKey string, now time.Time) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.pruneSaveFailStatesLocked(now, scopeKey)
+	st, ok := p.saveFailStates[scopeKey]
+	if !ok {
+		return nil
+	}
+	if !st.retryUntil.IsZero() && now.Before(st.retryUntil) {
+		return wrapRetryAfterSentinel(ErrAnisetteReprovisionRateLimited, st.retryUntil.Sub(now))
+	}
+	// 超过 24h 窗口的陈旧退避记录顺手回收，短期退避保留 failures 计数以便连续失败指数退避。
+	if st.retryUntil.IsZero() || now.Sub(st.retryUntil) >= defaultAnisetteReprovisionWindow {
+		delete(p.saveFailStates, scopeKey)
+	}
+	return nil
+}
+
+func (p *RemoteAnisetteHeaders) recordSaveFail(scopeKey string, now time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.saveFailStates == nil {
+		p.saveFailStates = make(map[string]anisetteSaveFailState)
+	}
+	p.pruneSaveFailStatesLocked(now, scopeKey)
+	st := p.saveFailStates[scopeKey]
+	st.failures++
+	backoff := defaultAnisetteSaveFailBaseBackoff
+	if shift := st.failures - 1; shift > 0 {
+		if shift > 6 {
+			backoff = maxAnisetteSaveFailBackoff
+		} else {
+			backoff = defaultAnisetteSaveFailBaseBackoff << shift
+			if backoff <= 0 || backoff > maxAnisetteSaveFailBackoff {
+				backoff = maxAnisetteSaveFailBackoff
+			}
+		}
+	}
+	st.retryUntil = now.Add(backoff)
+	p.saveFailStates[scopeKey] = st
+}
+
+func (p *RemoteAnisetteHeaders) clearSaveFail(scopeKey string) {
+	p.mu.Lock()
+	delete(p.saveFailStates, scopeKey)
+	p.mu.Unlock()
 }
 
 func (p *RemoteAnisetteHeaders) allowReprovisionMemory(accountID int64, deviceKey string, limit int, window time.Duration, now time.Time) error {
@@ -435,7 +518,20 @@ func (p *RemoteAnisetteHeaders) ensure(ctx context.Context, identity domain.Nati
 			return identity, nil, hdrErr
 		}
 
+		scopeKey := p.reprovisionScopeKey(accountID, deviceKey)
 		reason := "unprovisioned_45061"
+		if backoffErr := p.checkSaveFailBackoff(scopeKey, p.clock()); backoffErr != nil {
+			p.observeReprovision(ctx, AnisetteReprovisionEvent{
+				AccountID: accountID,
+				DeviceKey: deviceKey,
+				Endpoint:  endpoint,
+				Reason:    reason,
+				Allowed:   false,
+				Err:       backoffErr,
+				At:        p.clock(),
+			})
+			return identity, nil, backoffErr
+		}
 		if limitErr := p.allowReprovision(ctx, accountID, deviceKey, reason); limitErr != nil {
 			p.observeReprovision(ctx, AnisetteReprovisionEvent{
 				AccountID: accountID,
@@ -465,11 +561,13 @@ func (p *RemoteAnisetteHeaders) ensure(ctx context.Context, identity domain.Nati
 		defer client.Close()
 
 		var saveErr error
+		var savedIdentity bool
 		headers, reprovErr := p.reprovisionWithClient(ctx, client, endpoint, identity, device, func(updated domain.NativeDeviceSecrets) error {
 			if err := save(updated); err != nil {
 				saveErr = err
 				return err
 			}
+			savedIdentity = true
 			identity = updated
 			device, err = anisetteDevice(updated)
 			if err != nil {
@@ -477,6 +575,11 @@ func (p *RemoteAnisetteHeaders) ensure(ctx context.Context, identity domain.Nati
 			}
 			return err
 		})
+		if saveErr != nil {
+			p.recordSaveFail(scopeKey, p.clock())
+		} else if savedIdentity || reprovErr == nil {
+			p.clearSaveFail(scopeKey)
+		}
 		finalErr := saveErr
 		if finalErr == nil {
 			finalErr = reprovErr
@@ -496,26 +599,76 @@ func (p *RemoteAnisetteHeaders) ensure(ctx context.Context, identity domain.Nati
 		return identity, headers, nil
 	}
 
+	if err := ctx.Err(); err != nil {
+		return identity, nil, err
+	}
 	servers := slices.Clone(p.servers)
 	if i := slices.Index(servers, identity.AnisetteServer); i > 0 {
 		servers[0], servers[i] = servers[i], servers[0]
 	}
+	scopeKey := p.reprovisionScopeKey(accountID, deviceKey)
+	reason := "first_provision"
+	initialEndpoint := servers[0]
+
+	if backoffErr := p.checkSaveFailBackoff(scopeKey, p.clock()); backoffErr != nil {
+		p.observeReprovision(ctx, AnisetteReprovisionEvent{
+			AccountID: accountID,
+			DeviceKey: deviceKey,
+			Endpoint:  initialEndpoint,
+			Reason:    reason,
+			Allowed:   false,
+			Err:       backoffErr,
+			At:        p.clock(),
+		})
+		return identity, nil, backoffErr
+	}
+	if limitErr := p.allowReprovision(ctx, accountID, deviceKey, reason); limitErr != nil {
+		p.observeReprovision(ctx, AnisetteReprovisionEvent{
+			AccountID: accountID,
+			DeviceKey: deviceKey,
+			Endpoint:  initialEndpoint,
+			Reason:    reason,
+			Allowed:   false,
+			Err:       limitErr,
+			At:        p.clock(),
+		})
+		return identity, nil, limitErr
+	}
+
+	attemptedEndpoint := initialEndpoint
+	var finalErr error
+	defer func() {
+		p.observeReprovision(ctx, AnisetteReprovisionEvent{
+			AccountID: accountID,
+			DeviceKey: deviceKey,
+			Endpoint:  attemptedEndpoint,
+			Reason:    reason,
+			Allowed:   true,
+			Err:       finalErr,
+			At:        p.clock(),
+		})
+	}()
+
 	var lastErr error
 	for _, endpoint := range servers {
 		if err := ctx.Err(); err != nil {
+			finalErr = err
 			return identity, nil, err
 		}
+		attemptedEndpoint = endpoint
 		client, err := p.open(endpoint, transport)
 		if err != nil {
 			lastErr = err
 			continue
 		}
 		var saveErr error
+		var savedIdentity bool
 		headers, fetchErr := p.reprovisionWithClient(ctx, client, endpoint, identity, device, func(updated domain.NativeDeviceSecrets) error {
 			if err := save(updated); err != nil {
 				saveErr = err
 				return err
 			}
+			savedIdentity = true
 			identity = updated
 			device, err = anisetteDevice(updated)
 			if err != nil {
@@ -525,16 +678,29 @@ func (p *RemoteAnisetteHeaders) ensure(ctx context.Context, identity domain.Nati
 		})
 		client.Close()
 		if saveErr != nil {
+			p.recordSaveFail(scopeKey, p.clock())
+			finalErr = saveErr
 			return identity, nil, saveErr
 		}
 		if fetchErr == nil {
+			p.clearSaveFail(scopeKey)
+			finalErr = nil
 			return identity, headers, nil
+		}
+		if savedIdentity {
+			// Provision 已成功落库并推进 CAS 版本，禁止切备用节点再次 Provision 覆盖新身份；
+			// 立即终止切服，保留已落库身份并透传取头错误。
+			p.clearSaveFail(scopeKey)
+			finalErr = fetchErr
+			return identity, nil, fetchErr
 		}
 		lastErr = fetchErr
 	}
 	if errors.Is(lastErr, applenative.ErrAnisetteEnvMismatch) {
+		finalErr = lastErr
 		return identity, nil, lastErr
 	}
+	finalErr = applenative.ErrAnisetteFailed
 	return identity, nil, applenative.ErrAnisetteFailed
 }
 

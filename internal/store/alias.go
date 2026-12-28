@@ -6,7 +6,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"icloud-api/internal/domain"
@@ -20,7 +22,7 @@ const aliasBusinessMailRows = ` FROM alias_messages am JOIN archived_messages m 
 
 const aliasLatestBusinessMail = `(SELECT MAX(m.internal_date)` + aliasBusinessMailRows + `)`
 
-const aliasColumns = `
+const aliasColumnsPrefix = `
 	al.id, al.account_id, ac.email, al.address, al.label,
 	al.group_id, COALESCE(mg.name, ''), al.api_key_hash,
 	al.api_key_prefix, al.credential_mode, al.credential_ciphertext, al.imap_password_hash,
@@ -28,14 +30,22 @@ const aliasColumns = `
 	al.mailbox_uid_validity, al.mailbox_uid_next,
 	al.enabled, al.last_sync_status, al.last_sync_error,
 	al.last_synced_at, al.last_accessed_at, al.created_at, al.updated_at,
-	` + aliasLatestBusinessMail + `, NOT ac.enabled,
-	COALESCE((SELECT revision FROM alias_receive_revisions WHERE alias_id = al.id), 0),
+	`
+
+const aliasColumnsSuffix = `, NOT ac.enabled,
+	COALESCE(arr.revision, 0),
 	ac.receive_mode, ac.receiver_id`
 
-const aliasJoins = `
+const aliasColumns = aliasColumnsPrefix + aliasLatestBusinessMail + aliasColumnsSuffix
+const aliasLightColumns = aliasColumnsPrefix + `NULL::bigint` + aliasColumnsSuffix
+
+const aliasFilterJoins = `
 	FROM aliases al
 	JOIN accounts ac ON ac.id = al.account_id
 	LEFT JOIN mail_groups mg ON mg.id = al.group_id`
+
+const aliasJoins = aliasFilterJoins + `
+	LEFT JOIN alias_receive_revisions arr ON arr.alias_id = al.id`
 
 type AliasListFilter struct {
 	AccountID           *int64
@@ -76,6 +86,7 @@ type AliasAdminStateUpdate struct {
 }
 
 func (s *Store) CreateAlias(ctx context.Context, alias domain.Alias) (domain.Alias, error) {
+	ctx = WithScopedMailboxInvalidation(ctx)
 	credentialMode, err := aliasCredentialMode(alias)
 	if err != nil {
 		return domain.Alias{}, fmt.Errorf("create alias: %w", err)
@@ -141,9 +152,11 @@ func (s *Store) CreateAlias(ctx context.Context, alias domain.Alias) (domain.Ali
 	// Explicit legacy callers provide an already-established API-key hash and
 	// must not be silently rotated as part of the v2 credential setup.
 	if s.credentialFactory != nil && credentialMode == domain.AliasCredentialModeV2 {
-		if _, err := s.installGeneratedAliasCredentialsTx(ctx, tx, id, 1, true); err != nil {
+		material, err := s.installGeneratedAliasCredentialsTx(ctx, tx, id, 1, true)
+		if err != nil {
 			return domain.Alias{}, fmt.Errorf("create alias credentials: %w", err)
 		}
+		initialHash = material.APIKeyHash
 	}
 	if alias.Enabled {
 		// Alias membership does not change the mailbox UID stream. Preserve its
@@ -155,11 +168,10 @@ func (s *Store) CreateAlias(ctx context.Context, alias domain.Alias) (domain.Ali
 			return domain.Alias{}, err
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commitMailboxScopes(tx, []int64{id}, alias.AccountID, [][]byte{initialHash}); err != nil {
 		return domain.Alias{}, fmt.Errorf("commit alias creation: %w", err)
 	}
 	s.markPoolEnrollDirty()
-	s.invalidateAllMailboxCache()
 	s.PublishOperationalEvent("alias_create", "info", alias.AccountID, now)
 	return s.getAliasAfterWrite(id)
 }
@@ -214,6 +226,20 @@ func (s *Store) GetAlias(ctx context.Context, id int64) (domain.Alias, error) {
 	return scanAlias(s.queryRowContext(ctx,
 		`SELECT `+aliasColumns+aliasJoins+` WHERE al.id = ?`, id,
 	))
+}
+
+func (s *Store) GetAliasLightCached(ctx context.Context, id int64) (domain.Alias, error) {
+	if err := ctx.Err(); err != nil {
+		return domain.Alias{}, err
+	}
+	key := mailboxCacheKey{kind: mailboxAliasLightKey, aliasID: id}
+	clone := func(a domain.Alias) domain.Alias { return copyMailboxBinding(domain.MailboxBinding{Alias: a}).Alias }
+	if cached, _ := s.cachedMailbox(key); cached != nil {
+		return clone(cached.(domain.Alias)), nil
+	}
+	return loadMailboxCold(ctx, s, key, func() (domain.Alias, error) {
+		return scanAlias(s.queryRowContext(ctx, `SELECT `+aliasLightColumns+aliasJoins+` WHERE al.id = ?`, id))
+	}, clone)
 }
 
 func (s *Store) GetAliasByAddress(ctx context.Context, address string) (domain.Alias, error) {
@@ -286,15 +312,9 @@ func (s *Store) ListAliasesPage(ctx context.Context, filter AliasListFilter) (Al
 	}
 	if query := strings.TrimSpace(sanitizePostgresText(filter.Query)); query != "" {
 		pattern := "%" + escapeLikePattern(query) + "%"
-		predicates = append(predicates, `(
-			LOWER(al.address) LIKE LOWER(?) ESCAPE '!'
-			OR LOWER(al.label) LIKE LOWER(?) ESCAPE '!'
-		)`)
-		filterArgs = append(filterArgs, pattern, pattern)
-	}
-	predicate := ""
-	if len(predicates) > 0 {
-		predicate = ` WHERE ` + strings.Join(predicates, ` AND `)
+		predicates = append(predicates, "("+inboxAliasSearchExpression("al.")+" LIKE ? ESCAPE '!' AND (LOWER(al.address) LIKE ? ESCAPE '!' OR LOWER(al.label) LIKE ? ESCAPE '!'))")
+		lowerPattern := strings.ToLower(pattern)
+		filterArgs = append(filterArgs, lowerPattern, lowerPattern, lowerPattern)
 	}
 
 	if filter.AccountIDs != nil {
@@ -309,29 +329,57 @@ func (s *Store) ListAliasesPage(ctx context.Context, filter AliasListFilter) (Al
 			predicates = append(predicates, "al.account_id IN ("+strings.Join(marks, ",")+")")
 		}
 	}
-	predicate = " WHERE " + strings.Join(predicates, " AND ")
+	predicate := " WHERE " + strings.Join(predicates, " AND ")
 	var summary AliasCountSummary
-	if err := s.queryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(CASE WHEN al.enabled = TRUE AND ac.enabled = TRUE THEN 1 ELSE 0 END), 0)`+aliasJoins+predicate, filterArgs...).Scan(&summary.AllTotal, &summary.ActiveTotal); err != nil {
+	if err := s.queryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(CASE WHEN al.enabled = TRUE AND ac.enabled = TRUE THEN 1 ELSE 0 END), 0)`+aliasFilterJoins+predicate, filterArgs...).Scan(&summary.AllTotal, &summary.ActiveTotal); err != nil {
 		return AliasPage{}, fmt.Errorf("summarize aliases page: %w", err)
 	}
 	summary.DisabledTotal = summary.AllTotal - summary.ActiveTotal
 	if filter.Enabled != nil {
-		predicate += ` AND (al.enabled AND EXISTS (SELECT 1 FROM accounts ac WHERE ac.id = al.account_id AND ac.enabled = TRUE)) = ?`
-		filterArgs = append(filterArgs, *filter.Enabled)
+		if *filter.Enabled {
+			predicate += ` AND al.enabled = TRUE AND ac.enabled = TRUE`
+		} else {
+			predicate += ` AND (al.enabled = FALSE OR ac.enabled = FALSE)`
+		}
 	}
 	total := summary.AllTotal
 	if filter.Enabled != nil {
-		if err := s.queryRowContext(ctx,
-			`SELECT COUNT(*) FROM aliases al`+predicate,
-			filterArgs...,
-		).Scan(&total); err != nil {
-			return AliasPage{}, fmt.Errorf("count aliases page: %w", err)
+		if *filter.Enabled {
+			total = summary.ActiveTotal
+		} else {
+			total = summary.DisabledTotal
 		}
 	}
 
-	query := `SELECT ` + aliasColumns + aliasJoins + predicate +
-		` ORDER BY ` + listOrderBy(ctx, "aliases", "al.address, al.id") + ` LIMIT ? OFFSET ?`
+	orderBy := listOrderBy(ctx, "aliases", "al.address, al.id")
 	args := append(append([]any{}, filterArgs...), filter.Limit, filter.Offset)
+	var query string
+	if strings.Contains(orderBy, aliasLatestBusinessMail) {
+		sortedOrderBy := strings.ReplaceAll(orderBy, aliasLatestBusinessMail, "lm.latest_received_at")
+		query = `WITH latest_mail AS (
+			SELECT am.alias_id, MAX(m.internal_date) AS latest_received_at
+			FROM alias_messages am JOIN archived_messages m ON m.id = am.message_id
+			WHERE ` + aliasBusinessMailSubjectFilter + `
+			GROUP BY am.alias_id
+		), page_ids AS (
+			SELECT al.id` + aliasFilterJoins + ` LEFT JOIN latest_mail lm ON lm.alias_id = al.id` + predicate + ` ORDER BY ` + sortedOrderBy + ` LIMIT ? OFFSET ?
+		)
+		SELECT ` + aliasColumnsPrefix + `lm.latest_received_at` + aliasColumnsSuffix + aliasJoins +
+			` JOIN page_ids pi ON pi.id = al.id LEFT JOIN latest_mail lm ON lm.alias_id = al.id
+			ORDER BY ` + sortedOrderBy
+	} else {
+		query = `WITH page_ids AS (
+			SELECT al.id` + aliasFilterJoins + predicate + ` ORDER BY ` + orderBy + ` LIMIT ? OFFSET ?
+		), latest_mail AS (
+			SELECT am.alias_id, MAX(m.internal_date) AS latest_received_at
+			FROM alias_messages am JOIN archived_messages m ON m.id = am.message_id
+			WHERE am.alias_id IN (SELECT id FROM page_ids) AND ` + aliasBusinessMailSubjectFilter + `
+			GROUP BY am.alias_id
+		)
+		SELECT ` + aliasColumnsPrefix + `lm.latest_received_at` + aliasColumnsSuffix + aliasJoins +
+			` JOIN page_ids pi ON pi.id = al.id LEFT JOIN latest_mail lm ON lm.alias_id = al.id
+			ORDER BY ` + orderBy
+	}
 	rows, err := s.queryContext(ctx, query, args...)
 	if err != nil {
 		return AliasPage{}, fmt.Errorf("list aliases page: %w", err)
@@ -367,7 +415,7 @@ func (s *Store) listAliases(ctx context.Context, enabledOnly bool, accountIDs ..
 	if len(accountIDs) > 1 {
 		return nil, fmt.Errorf("list aliases: expected at most one account id")
 	}
-	query := `SELECT ` + aliasColumns + aliasJoins
+	query := `SELECT ` + aliasLightColumns + aliasJoins
 	var args []any
 	var predicates []string
 	if len(accountIDs) == 1 {
@@ -404,6 +452,7 @@ func (s *Store) listAliases(ctx context.Context, enabledOnly bool, accountIDs ..
 }
 
 func (s *Store) DeleteAlias(ctx context.Context, id int64) error {
+	ctx = WithScopedMailboxInvalidation(ctx)
 	var accountID int64
 	var enabled bool
 	var lastSyncError string
@@ -458,11 +507,18 @@ func (s *Store) DeleteAlias(ctx context.Context, id int64) error {
 			return fmt.Errorf("advance account version after alias delete: %w", err)
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if err := s.commitMailboxScopes(tx, []int64{id}, accountID, nil); err != nil {
 		return fmt.Errorf("commit alias deletion: %w", err)
 	}
-	s.invalidateAllMailboxCache()
 	return nil
+}
+
+// Fence both reads already in flight and reads started while COMMIT was pending.
+func (s *Store) commitMailboxScopes(tx *sql.Tx, aliases []int64, accountID int64, newHashes [][]byte) error {
+	accounts := []int64{accountID}
+	s.InvalidateRotatedAliases(aliases, accounts, nil, newHashes)
+	defer s.InvalidateRotatedAliases(aliases, accounts, nil, newHashes)
+	return tx.Commit()
 }
 
 func (s *Store) getAliasAfterWrite(id int64) (domain.Alias, error) {
@@ -471,19 +527,126 @@ func (s *Store) getAliasAfterWrite(id int64) (domain.Alias, error) {
 	return s.GetAlias(ctx, id)
 }
 
+type aliasAccessWriter struct {
+	mu         sync.Mutex
+	pending    map[int64]int64
+	recent     map[int64]int64
+	stop, done chan struct{}
+	closed     bool
+	err        error
+}
+
 func (s *Store) TouchAliasAccess(ctx context.Context, id int64, accessedAt time.Time) error {
-	var exists bool
-	err := s.queryRowContext(ctx, `WITH touched AS (
-		UPDATE aliases SET last_accessed_at = $1 WHERE id = $2
-		AND (last_accessed_at IS NULL OR last_accessed_at < $3) RETURNING id
-	) SELECT EXISTS(SELECT 1 FROM touched) OR EXISTS(SELECT 1 FROM aliases WHERE id=$2)`,
-		timestamp(accessedAt), id, timestamp(accessedAt.Add(-30*time.Second)),
-	).Scan(&exists)
-	if err != nil {
-		return fmt.Errorf("touch alias access: %w", err)
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	if !exists {
+	if id <= 0 {
 		return ErrNotFound
+	}
+	if s == nil || s.db == nil {
+		return sql.ErrConnDone
+	}
+	w := &s.aliasAccess
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return sql.ErrConnDone
+	}
+	if w.stop == nil {
+		w.stop, w.done = make(chan struct{}), make(chan struct{})
+		w.pending, w.recent = make(map[int64]int64), make(map[int64]int64)
+		go s.runAliasAccessWriter()
+	}
+	ts := timestamp(accessedAt)
+	if prev, ok := w.pending[id]; ok {
+		w.pending[id] = max(prev, ts)
+	} else if last, ok := w.recent[id]; !ok || ts >= last+int64(time.Minute) {
+		w.pending[id] = ts
+	}
+	return nil
+}
+
+func (s *Store) runAliasAccessWriter() {
+	w := &s.aliasAccess
+	defer close(w.done)
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			_ = s.flushAliasAccess()
+		case <-w.stop:
+			w.err = s.flushAliasAccess()
+			return
+		}
+	}
+}
+
+func (s *Store) closeAliasAccessWriter() error {
+	w := &s.aliasAccess
+	w.mu.Lock()
+	if !w.closed && w.stop != nil {
+		close(w.stop)
+	}
+	w.closed = true
+	done := w.done
+	w.mu.Unlock()
+	if done != nil {
+		<-done
+	}
+	return w.err
+}
+
+func (s *Store) flushAliasAccess() error {
+	w := &s.aliasAccess
+	now := time.Now
+	if s.now != nil {
+		now = s.now
+	}
+	cutoff := timestamp(now().Add(-time.Minute))
+	w.mu.Lock()
+	for id, last := range w.recent {
+		if last <= cutoff {
+			delete(w.recent, id)
+		}
+	}
+	if len(w.pending) == 0 {
+		w.mu.Unlock()
+		return nil
+	}
+	pending := w.pending
+	w.pending = make(map[int64]int64)
+	ids := make([]int64, 0, len(pending))
+	for id, ts := range pending {
+		ids = append(ids, id)
+		w.recent[id] = ts
+	}
+	w.mu.Unlock()
+	slices.Sort(ids)
+	ctx, cancel := context.WithTimeout(WithScopedMailboxInvalidation(context.Background()), 5*time.Second)
+	defer cancel()
+	for len(ids) > 0 {
+		n := min(len(ids), 512)
+		var query strings.Builder
+		query.WriteString(`UPDATE aliases SET last_accessed_at = GREATEST(aliases.last_accessed_at, v.ts) FROM (VALUES `)
+		args := make([]any, 0, 2*n)
+		for i, id := range ids[:n] {
+			if i > 0 {
+				query.WriteByte(',')
+			}
+			fmt.Fprintf(&query, "($%d::bigint,$%d::bigint)", 2*i+1, 2*i+2)
+			args = append(args, id, pending[id])
+		}
+		query.WriteString(`) AS v(id, ts) WHERE aliases.id = v.id AND (aliases.last_accessed_at IS NULL OR aliases.last_accessed_at < v.ts)`)
+		if _, err := s.execContext(ctx, query.String(), args...); err != nil {
+			w.mu.Lock()
+			for _, id := range ids {
+				w.pending[id] = max(w.pending[id], pending[id])
+			}
+			w.mu.Unlock()
+			return fmt.Errorf("flush alias access: %w", err)
+		}
+		ids = ids[n:]
 	}
 	return nil
 }
@@ -518,6 +681,7 @@ func (s *Store) updateAliasState(
 	groupID *int64,
 	groupIDPresent bool,
 ) error {
+	ctx = WithScopedMailboxInvalidation(ctx)
 	if groupIDPresent && groupID != nil && *groupID < 1 {
 		return errors.New("group ID must be positive")
 	}
@@ -617,11 +781,10 @@ func (s *Store) updateAliasState(
 		return err
 	}
 
-	if err := tx.Commit(); err != nil {
+	if err := s.commitMailboxScopes(tx, []int64{id}, accountID, nil); err != nil {
 		return fmt.Errorf("commit transaction: %w", err)
 	}
 	s.markPoolEnrollDirty()
-	s.invalidateAllMailboxCache()
 	return nil
 }
 

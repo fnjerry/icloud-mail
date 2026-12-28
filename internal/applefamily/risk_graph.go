@@ -347,11 +347,18 @@ func (s *Service) buildAntiBanRiskGraph(ctx context.Context, snapshot *antiBanGr
 	// 仅在实现 ListAccounts（真实 store 或完整图谱 repo）时调用 ListFamilyOverview，避免精简 stub panic。
 	if hasAccountsRepo {
 		if repo, ok := s.repo.(riskGraphFamilyOverviewRepository); ok {
-			rows, _, err := repo.ListFamilyOverview(ctx, "", "", 5000, 0)
-			if err != nil {
-				slog.WarnContext(ctx, "antiban_risk_graph_family_overview_failed", slog.String("error", err.Error()))
-			} else {
-				familyRows = rows
+			const pageSize = 500
+			const maxPages = 200
+			for page := 0; page < maxPages; page++ {
+				rows, total, err := repo.ListFamilyOverview(ctx, "", "", pageSize, page*pageSize)
+				if err != nil {
+					slog.WarnContext(ctx, "antiban_risk_graph_family_overview_failed", slog.String("error", err.Error()))
+					break
+				}
+				familyRows = append(familyRows, rows...)
+				if len(rows) == 0 || len(familyRows) >= total || len(rows) < pageSize {
+					break
+				}
 			}
 		}
 	}
@@ -655,10 +662,11 @@ func (s *Service) buildAntiBanRiskGraph(ctx context.Context, snapshot *antiBanGr
 	// Reprovision uses a seven-day window; velocity is per operation over 24 hours.
 	cutoff24h := now.Add(-24 * time.Hour)
 	type reprovStat struct {
-		count7d    int
-		count24h   int
-		lastReason string
-		lastAt     time.Time
+		count7d         int
+		count24h        int
+		lastReason      string
+		lastAt          time.Time
+		nonFirstOrError bool
 	}
 	type velStat struct {
 		count24h int
@@ -683,6 +691,9 @@ func (s *Service) buildAntiBanRiskGraph(ctx context.Context, snapshot *antiBanGr
 			st.count7d++
 			if !ev.CreatedAt.Before(cutoff24h) {
 				st.count24h++
+			}
+			if ev.Reason != "first_provision" || strings.TrimSpace(ev.Detail) != "" {
+				st.nonFirstOrError = true
 			}
 			if ev.CreatedAt.After(st.lastAt) {
 				st.lastAt = ev.CreatedAt
@@ -723,6 +734,9 @@ func (s *Service) buildAntiBanRiskGraph(ctx context.Context, snapshot *antiBanGr
 		dailyLimit = domain.DefaultAntiBanPolicy().ReprovisionDailyLimit
 	}
 	for acctID, st := range reprovStats {
+		if st.count7d == 1 && !st.nonFirstOrError {
+			continue
+		}
 		if st.count7d <= 2 && st.count24h < dailyLimit {
 			continue
 		}

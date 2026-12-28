@@ -667,16 +667,34 @@ func (s *Store) SuggestInboxAliases(ctx context.Context, query string, limit int
 	condition, args := inboxAccountCondition(accountIDs)
 	where += condition
 	if query != "" {
-		pattern := "%" + escapeLikePattern(query) + "%"
-		where += ` AND (LOWER(al.address) LIKE LOWER(?) ESCAPE '!' OR LOWER(al.label) LIKE LOWER(?) ESCAPE '!')`
-		args = append(args, pattern, pattern)
+		pattern := "%" + escapeLikePattern(strings.ToLower(query)) + "%"
+		where += " AND (" + inboxAliasSearchExpression("al.") + " LIKE ? ESCAPE '!' AND (LOWER(al.address) LIKE ? ESCAPE '!' OR LOWER(al.label) LIKE ? ESCAPE '!'))"
+		args = append(args, pattern, pattern, pattern)
 	}
 	args = append(args, limit)
 	rows, err := s.queryContext(ctx, `
-		SELECT `+aliasColumns+aliasJoins+where+`
-		ORDER BY CASE WHEN EXISTS (SELECT 1`+aliasBusinessMailRows+`) THEN 0 ELSE 1 END,
-		         al.updated_at DESC, al.id DESC
-		LIMIT ?`, args...)
+		WITH biz_aliases AS (
+			SELECT DISTINCT am.alias_id
+			FROM alias_messages am
+			JOIN archived_messages m ON m.id = am.message_id
+			WHERE `+aliasBusinessMailSubjectFilter+`
+		), page_ids AS (
+			SELECT al.id, CASE WHEN ba.alias_id IS NOT NULL THEN 0 ELSE 1 END AS has_mail
+			`+aliasFilterJoins+`
+			LEFT JOIN biz_aliases ba ON ba.alias_id = al.id`+where+`
+			ORDER BY has_mail, al.updated_at DESC, al.id DESC
+			LIMIT ?
+		), latest_mail AS (
+			SELECT am.alias_id, MAX(m.internal_date) AS latest_received_at
+			FROM alias_messages am
+			JOIN archived_messages m ON m.id = am.message_id
+			WHERE am.alias_id IN (SELECT id FROM page_ids) AND `+aliasBusinessMailSubjectFilter+`
+			GROUP BY am.alias_id
+		)
+		SELECT `+aliasColumnsPrefix+`lm.latest_received_at`+aliasColumnsSuffix+aliasJoins+`
+		JOIN page_ids pi ON pi.id = al.id
+		LEFT JOIN latest_mail lm ON lm.alias_id = al.id
+		ORDER BY pi.has_mail, al.updated_at DESC, al.id DESC`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("suggest inbox aliases: %w", err)
 	}
