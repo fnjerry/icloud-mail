@@ -67,6 +67,7 @@ const STORAGE_SCHEMA = {
   usedBytes: F.int(0),
   availableBytes: F.int(0),
   paidBytes: F.int(0),
+  overQuota: F.bool(false),
   planEndpointAvailable: F.bool(false),
   error: F.str(""),
 };
@@ -427,6 +428,14 @@ export function normalizeAccountReadiness(raw = {}) {
     appleLoginId: F.str(""),
     receiveMode: F.nonEmpty("imap"),
     lifecycleState: F.nonEmpty("draft"),
+    riskState: F.lower("", "risk_state", "riskState"),
+    riskReasonCode: F.trim("", "risk_reason_code", "riskReasonCode"),
+    riskReasonDetail: F.trim("", "risk_reason_detail", "riskReasonDetail"),
+    accountLocked: (rawSrc, out) => {
+      const explicit = firstDefined(rawSrc, "account_locked", "accountLocked", "AccountLocked");
+      if (typeof explicit === "boolean") return explicit;
+      return String(out.lifecycleState || "").trim().toLowerCase() === "locked" || out.riskState === "frozen_locked";
+    },
     deviceGeneration: F.int(0),
     profileRevision: F.int(0),
     capabilities: () => capabilities,

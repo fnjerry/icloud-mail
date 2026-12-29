@@ -3,8 +3,11 @@ package syncer
 import (
 	"context"
 	"errors"
+	"io"
 	"math/rand/v2"
+	"net"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -15,7 +18,29 @@ import (
 	"icloud-api/internal/store"
 )
 
+type manualDemandSyncKey struct{}
+
+// WithManualDemandSync marks a context as an explicit administrator-triggered
+// inbox sync so ActiveReceiver uses a short click-debounce window instead of
+// waiting out the long IDLE freshness window. Security/quarantine/egress guards
+// remain strictly enforced.
+func WithManualDemandSync(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, manualDemandSyncKey{}, true)
+}
+
+func isManualDemandSync(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(manualDemandSyncKey{}).(bool)
+	return v
+}
+
 const (
+	manualDemandMinInterval        = 3 * time.Second
 	defaultActiveFreshness         = 105 * time.Second
 	defaultActiveFallbackFreshness = 8 * time.Second
 	defaultActiveArmWindow         = 90 * time.Second
@@ -325,6 +350,7 @@ type activeReceiverWorker struct {
 	done                chan struct{}
 	lastAccess          time.Time
 	lastSync            time.Time
+	lastManualSync      time.Time
 	generation          uint64
 	committed           uint64
 	connected           bool
@@ -394,6 +420,7 @@ func (r *ActiveReceiver) CancelAccount(accountID int64) {
 	}
 	r.invalidateAliasMetaByAccount(accountID)
 	r.mu.Lock()
+	delete(r.pendingArms, accountID)
 	w := r.workers[accountID]
 	if w != nil {
 		w.cancel()
@@ -406,7 +433,7 @@ func (r *ActiveReceiver) CancelAccount(accountID int64) {
 // arm is recorded (bounded to 90s TTL and 4096 entries) and adopted when the
 // worker first starts.
 func (r *ActiveReceiver) ArmAccount(accountID int64, window time.Duration) {
-	if r == nil || accountID < 1 {
+	if r == nil || accountID < 1 || r.manager.accountLocked(r.ctx, accountID) {
 		return
 	}
 	if window <= 0 {
@@ -528,7 +555,7 @@ func (r *ActiveReceiver) startWorkerLocked(
 // accountID when no worker is active yet. It never blocks the caller, deduplicates
 // concurrent prewarm requests per account, and bounds background lookups.
 func (r *ActiveReceiver) PrewarmAccount(accountID int64) {
-	if r == nil || accountID < 1 {
+	if r == nil || accountID < 1 || r.manager.accountLocked(r.ctx, accountID) {
 		return
 	}
 	r.mu.Lock()
@@ -713,9 +740,13 @@ func (r *ActiveReceiver) SyncAlias(ctx context.Context, aliasID int64) error {
 		return errors.New("active receiver persistence unavailable")
 	}
 
+	manualDemand := isManualDemandSync(ctx)
 	versioner, hasVersioner := r.manager.repo.(mailboxScopeVersioner)
 	if hasVersioner {
 		if entry, hit := r.aliasMeta.get(aliasID); hit {
+			if r.manager.accountLocked(ctx, entry.accountID) {
+				return ErrAccountQuarantined
+			}
 			now := r.now()
 			if now.Sub(entry.verifiedAt) < aliasMetaCacheTTL &&
 				entry.enabled && entry.transport != store.MailTransportWebmail {
@@ -730,11 +761,24 @@ func (r *ActiveReceiver) SyncAlias(ctx context.Context, aliasID int64) error {
 					if w != nil && !w.closed && (w.ctx == nil || w.ctx.Err() == nil) &&
 						w.identity == entry.identity && w.connected && w.err == nil &&
 						!w.lastSync.IsZero() && w.committed == w.generation &&
-						!entry.aliasCreatedAt.After(w.lastSync) &&
-						now.Sub(w.lastSync) < r.effectiveFreshnessLocked(w, now) {
-						w.lastAccess = now
-						r.mu.Unlock()
-						return nil
+						!entry.aliasCreatedAt.After(w.lastSync) {
+						freshWindow := r.effectiveFreshnessLocked(w, now)
+						if manualDemand {
+							if freshWindow > manualDemandMinInterval {
+								freshWindow = manualDemandMinInterval
+							}
+							withinManualCooldown := now.Sub(w.lastSync) < freshWindow ||
+								(!w.lastManualSync.IsZero() && now.Sub(w.lastManualSync) < manualDemandMinInterval)
+							if withinManualCooldown {
+								w.lastAccess = now
+								r.mu.Unlock()
+								return nil
+							}
+						} else if now.Sub(w.lastSync) < freshWindow {
+							w.lastAccess = now
+							r.mu.Unlock()
+							return nil
+						}
 					}
 					r.mu.Unlock()
 				}
@@ -759,6 +803,9 @@ func (r *ActiveReceiver) SyncAlias(ctx context.Context, aliasID int64) error {
 	}
 	if hasVersioner {
 		preGlobal2, preAliasVer2, preAccountVer, preListening2 = versioner.MailboxScopeVersion(aliasID, a.AccountID)
+	}
+	if r.manager.accountLocked(ctx, a.AccountID) {
+		return ErrAccountQuarantined
 	}
 	account, err := r.manager.repo.GetAccount(ctx, a.AccountID)
 	if err != nil {
@@ -867,8 +914,18 @@ func (r *ActiveReceiver) SyncAlias(ctx context.Context, aliasID int64) error {
 	}
 	w.lastAccess = now
 	freshness := r.effectiveFreshnessLocked(w, now)
-	if w.committed == w.generation && (w.lastSync.IsZero() || now.Sub(w.lastSync) >= freshness || a.CreatedAt.After(w.lastSync)) {
+	shouldTrigger := w.lastSync.IsZero() || now.Sub(w.lastSync) >= freshness || a.CreatedAt.After(w.lastSync)
+	if !shouldTrigger && manualDemand {
+		manualWindow := min(freshness, manualDemandMinInterval)
+		if now.Sub(w.lastSync) >= manualWindow && (w.lastManualSync.IsZero() || now.Sub(w.lastManualSync) >= manualDemandMinInterval) {
+			shouldTrigger = true
+		}
+	}
+	if w.committed == w.generation && shouldTrigger {
 		w.pendingWakeByPush = false
+		if manualDemand {
+			w.lastManualSync = now
+		}
 		w.generation++
 	}
 	// Wait for the generation observed on admission, not a moving target when
@@ -957,7 +1014,7 @@ func (r *ActiveReceiver) watchAccount(w *activeReceiverWorker) {
 	if r.watch == nil || !isIMAPReceiveMode(w.account.ReceiveMode) {
 		return
 	}
-	if r.manager.isSelfHealIsolated(w.ctx, w.account.ID) {
+	if r.manager.accountLocked(w.ctx, w.account.ID) || r.manager.isSelfHealIsolated(w.ctx, w.account.ID) {
 		r.invalidateAliasMetaByAccount(w.account.ID)
 		r.invalidateRepoAccountScope(w.account.ID)
 		w.cancel()
@@ -984,7 +1041,7 @@ func (r *ActiveReceiver) watchAccount(w *activeReceiverWorker) {
 	}
 	fastFailRetry := watchFastFailInitialRetry
 	for w.ctx.Err() == nil {
-		if r.manager.isSelfHealIsolated(w.ctx, w.account.ID) {
+		if r.manager.accountLocked(w.ctx, w.account.ID) || r.manager.isSelfHealIsolated(w.ctx, w.account.ID) {
 			r.invalidateAliasMetaByAccount(w.account.ID)
 			r.invalidateRepoAccountScope(w.account.ID)
 			w.cancel()
@@ -1004,6 +1061,10 @@ func (r *ActiveReceiver) watchAccount(w *activeReceiverWorker) {
 		started := r.now()
 		watchCtx := withNativeRoute(w.ctx, r.manager.repo, r.manager.cipher, w.account, nil)
 		err = r.watch(mailfetch.WithActiveMailboxWatch(watchCtx), w.account, password, func() { r.notify(w, true) })
+		if isAppleLock(err) {
+			r.manager.reportLocked(w.ctx, w.account.ID, err)
+			return
+		}
 		password = ""
 		sessionDuration := r.now().Sub(started)
 		if w.ctx.Err() != nil {
@@ -1037,10 +1098,59 @@ func (r *ActiveReceiver) watchAccount(w *activeReceiverWorker) {
 			fastFailRetry = min(2*fastFailRetry, watchFastFailMaxRetry)
 		}
 		r.manager.logger.Warn("活跃主号通知连接中断，将退避重连", "account_id", w.account.ID,
-			"operation", "active_mail_watch_retry", "retry_after_seconds", int(baseDelay.Seconds()))
+			"operation", "active_mail_watch_retry",
+			"session_duration_ms", sessionDuration.Milliseconds(),
+			"reason", safeWatchDisconnectReason(err),
+			"retry_after_seconds", int(baseDelay.Seconds()))
 		if !r.waitWatchRetry(w.ctx, baseDelay+time.Duration(rand.Int64N(int64(baseDelay/4)+1))) {
 			return
 		}
+	}
+}
+
+// safeWatchDisconnectReason maps watch/IDLE disconnect errors to a fixed,
+// sanitized token so logs never leak raw upstream payloads, credentials, or
+// proxy URLs.
+func safeWatchDisconnectReason(err error) string {
+	if err == nil {
+		return "closed"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "context_canceled"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "deadline_exceeded"
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return "eof"
+	}
+	if errors.Is(err, net.ErrClosed) {
+		return "conn_closed"
+	}
+	if errors.Is(err, syscall.ECONNRESET) {
+		return "conn_reset"
+	}
+	if errors.Is(err, syscall.EPIPE) {
+		return "broken_pipe"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "timeout"
+	}
+	msg := err.Error()
+	if domain.IsIMAPAuthenticationFailure(msg) {
+		return "auth_rejected"
+	}
+	lower := strings.ToLower(msg)
+	switch {
+	case strings.Contains(lower, "timeout") || strings.Contains(lower, "timed out"):
+		return "timeout"
+	case strings.Contains(lower, "connection reset") || strings.Contains(lower, "broken pipe") || strings.Contains(lower, "use of closed network connection"):
+		return "network_reset"
+	case strings.Contains(lower, "eof"):
+		return "eof"
+	default:
+		return "upstream_error"
 	}
 }
 
@@ -1056,6 +1166,10 @@ func (r *ActiveReceiver) run(w *activeReceiverWorker) {
 		close(w.done)
 		r.mu.Unlock()
 	}()
+	if r.manager.accountLocked(w.ctx, w.account.ID) {
+		w.cancel()
+		return
+	}
 	receiveCtx := w.ctx
 	if owner, ok := r.manager.fetcher.(interface {
 		OpenActiveAccount(context.Context, int64) (context.Context, func())

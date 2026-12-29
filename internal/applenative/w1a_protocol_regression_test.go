@@ -306,16 +306,16 @@ func TestDaemonHeaders_ADSIDToken_AndFreshPerRequestOTP(t *testing.T) {
 			}
 			uniq[otp] = true
 		}
-		wantICloudToken := base64.StdEncoding.EncodeToString([]byte(creds.ADSID + ":" + creds.ICloudToken))
-		wantFamilyToken := base64.StdEncoding.EncodeToString([]byte(creds.ADSID + ":" + creds.FamilyToken))
+		wantICloudToken := base64.StdEncoding.EncodeToString([]byte(creds.DSID + ":" + creds.ICloudToken))
+		wantFamilyToken := base64.StdEncoding.EncodeToString([]byte(creds.DSID + ":" + creds.FamilyToken))
 		for _, tok := range seenGSTokens {
 			if tok != wantICloudToken {
-				t.Fatalf("X-Apple-GS-Token=%q, want ADSID-based token %q", tok, wantICloudToken)
+				t.Fatalf("X-Apple-GS-Token=%q, want DSID-based token %q", tok, wantICloudToken)
 			}
 		}
 		for _, tok := range seenFamilyGSTokens {
 			if tok != wantFamilyToken {
-				t.Fatalf("X-Apple-Family-GS-Token=%q, want ADSID-based token %q", tok, wantFamilyToken)
+				t.Fatalf("X-Apple-Family-GS-Token=%q, want DSID-based token %q", tok, wantFamilyToken)
 			}
 		}
 	})
@@ -479,10 +479,11 @@ func TestNativeHME_HTTP403NotMappedToSessionExpired(t *testing.T) {
 		t.Fatalf("expected forbidden reason, got %+v", appleErr.AccountAction)
 	}
 
-	// Contrast: HTTP 401 must still map to ErrNativeSessionExpired.
+	// Contrast: maildomainws HTTP 401 maps to apple.ErrHMEAuthentication (not ErrNativeSessionExpired)
+	// so maildomainws rejection never forces full native device session recovery.
 	err401 := parseNativeHMEError(http.StatusUnauthorized, []byte(`{"success":false,"error":{"errorCode":"401"}}`))
-	if !errors.Is(err401, ErrNativeSessionExpired) {
-		t.Fatalf("HTTP 401 must still map to ErrNativeSessionExpired, got %v", err401)
+	if !errors.Is(err401, apple.ErrHMEAuthentication) || errors.Is(err401, ErrNativeSessionExpired) {
+		t.Fatalf("maildomainws HTTP 401 must map to apple.ErrHMEAuthentication without ErrNativeSessionExpired, got %v", err401)
 	}
 }
 
